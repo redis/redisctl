@@ -296,11 +296,12 @@ impl CrdbTaskCommands {
 
                 match result {
                     Ok(_) => println!("Task {} retry initiated", task_id),
-                    Err(_) => {
+                    Err(e) if e.is_not_found() => {
                         // If retry endpoint doesn't exist, provide alternative
                         println!("Retry operation not available for task {}", task_id);
                         println!("Consider creating a new task with the same configuration");
                     }
+                    Err(e) => return Err(RedisCtlError::from(e)),
                 }
             }
 
@@ -315,10 +316,11 @@ impl CrdbTaskCommands {
 
                 match result {
                     Ok(_) => println!("Task {} paused", task_id),
-                    Err(_) => {
+                    Err(e) if e.is_not_found() => {
                         println!("Pause operation not available for task {}", task_id);
                         println!("Task pause may not be supported for this task type");
                     }
+                    Err(e) => return Err(RedisCtlError::from(e)),
                 }
             }
 
@@ -333,10 +335,11 @@ impl CrdbTaskCommands {
 
                 match result {
                     Ok(_) => println!("Task {} resumed", task_id),
-                    Err(_) => {
+                    Err(e) if e.is_not_found() => {
                         println!("Resume operation not available for task {}", task_id);
                         println!("Task resume may not be supported for this task type");
                     }
+                    Err(e) => return Err(RedisCtlError::from(e)),
                 }
             }
         }
