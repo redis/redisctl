@@ -171,9 +171,11 @@ async fn api(
     auth: Auth<'_>,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let pathname = reqwest::Url::parse(url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| url.to_string());
+    // Only a URL with an authority has a path that cannot hold the userinfo.
+    let pathname = match reqwest::Url::parse(url) {
+        Ok(u) if !u.cannot_be_a_base() => u.path().to_string(),
+        _ => super::util::mask_url(url),
+    };
     let mut request = match method {
         "POST" => client.post(url),
         _ => client.get(url),
@@ -483,6 +485,21 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("s3cret"), "{msg}");
         assert!(msg.contains("user:****@mcp.example.com"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn api_errors_never_print_the_url_password() {
+        let client = reqwest::Client::new();
+        // Neither form is split into authority and path by the URL parser.
+        for url in [
+            "https://default:s3cret@host:abc/health",
+            "default:s3cret@host:6379/health",
+        ] {
+            let err = api(&client, "GET", url, Auth::None, None)
+                .await
+                .unwrap_err();
+            assert!(!err.contains("s3cret"), "{err}");
+        }
     }
 
     #[tokio::test]
