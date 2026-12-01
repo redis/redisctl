@@ -320,6 +320,7 @@ async fn run_inner(
             ) => {
                 let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
                 if dry || !interactive {
+                    telemetry.props.failure_kind = Some("sign_in_required");
                     // Its own Display suggests `profile set`, a second fix.
                     let reason = match e {
                         RedisCtlError::NoProfileConfigured { .. } => {
@@ -364,6 +365,7 @@ async fn run_inner(
             profile,
             dry,
             args.defaults,
+            &mut telemetry.props.failure_kind,
         )
         .await?;
         // A freshly published endpoint's DNS can lag the API; gate before any
@@ -533,6 +535,7 @@ async fn run_inner(
                 dim(&format!("({})", engine::mask_url(url)))
             ),
             Err(e) => {
+                telemetry.props.failure_kind = e.connection_kind();
                 println!("{} {e}", output::red("✗"));
                 return Err(e.into_cli_error(url));
             }

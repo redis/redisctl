@@ -98,6 +98,8 @@ fn run_init_cloud(cfg: &TempDir, dir: &std::path::Path, repo: &TempDir, extra: &
         "REDIS_CLOUD_SECRET_KEY",
         "REDIS_CLOUD_API_URL",
         "REDISCTL_PROFILE",
+        "DO_NOT_TRACK",
+        "REDISCTL_INIT_TELEMETRY",
     ] {
         cmd.env_remove(var);
     }
@@ -438,14 +440,36 @@ async fn piped_stdin_without_a_name_lists_both_tiers_and_refuses() {
     let server = MockServer::start().await;
     write_cloud_profile(&cfg, &server.uri());
     mount_both_tiers(&server, "h:1").await;
+    let amplitude = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/2/httpapi"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&amplitude)
+        .await;
+    telemetry_notice_seen(cfg.path());
 
     run_init_cloud(&cfg, project.path(), &repo, &[])
+        .env("REDISCTL_INIT_AMPLITUDE_KEY", "test-key")
+        .env(
+            "REDISCTL_INIT_AMPLITUDE_URL",
+            format!("{}/2/httpapi", amplitude.uri()),
+        )
+        .env("HOME", cfg.path())
         .assert()
         .failure()
         .stderr(predicates::str::contains("essentials-db"))
         .stderr(predicates::str::contains("Flexible subscription 2"))
         .stderr(predicates::str::contains("--cloud --name <its name>"));
     assert!(!project.path().join(".env").exists());
+    // The refusal shares the generic "error" code, so only failure_kind names it.
+    let requests = amplitude.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let props =
+        requests[0].body_json::<serde_json::Value>().unwrap()["events"][0]["event_properties"]
+            .clone();
+    assert_eq!(props["failed_step"], "database");
+    assert_eq!(props["error_code"], "error");
+    assert_eq!(props["failure_kind"], "name_required");
 }
 
 /// Signing in needs a person at a terminal; a piped run names the command instead
