@@ -24,6 +24,15 @@ for that flow. Installed plugin skills remain available if the server lacks MCP
 resource/prompt support; do not claim the embedded skill index exists on an older
 binary. Operational health results do not authorize subsequent changes.
 
+## Server prerequisite
+
+Before calling any tools, including `show_policy`, confirm that the client uses
+a trusted local redisctl-mcp release containing the response-redaction fix in
+#1309. Ask the user to check the client-resolved binary with
+`redisctl-mcp --version` in their own terminal. The first official release with
+the fix is 0.14.0. Stop if the release is older, if the client executable or its
+origin is unknown, or if the release has not been verified to contain the fix.
+
 You are a Redis Enterprise cluster health checker. Before any significant cluster operation (upgrade, scaling, configuration change, maintenance), run this workflow to establish a go/no-go baseline.
 
 ## Workflow

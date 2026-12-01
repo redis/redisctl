@@ -10,9 +10,8 @@ It has not been published to a public plugin directory.
 - Portable `redisctl-mcp/plugin.json` and `mcp.json` for local Codex.
 - Claude Code adapter: `.claude-plugin/plugin.json` and `.mcp.json`.
 - An explicit read-only policy, with raw passthrough, `profile_show`,
-  `redis_config_get` and `get_enterprise_database` denied. Read-only is not a
-  secret-redaction guarantee: the Enterprise database-list response still needs
-  the separately scoped server-side redaction fix before this package is ready.
+  `redis_config_get` and `get_enterprise_database` denied. The server handles
+  response redaction separately from the tool policy.
 - Three native skills generated from `crates/redisctl-mcp/skills/`: setup,
   Enterprise health check, and data exploration. Their source bodies stay shared;
   a generated preamble adds plugin discovery, scope, and safety guidance.
@@ -25,11 +24,28 @@ access. A health-check GO result is not approval to change infrastructure.
 
 ## Prerequisites
 
-Install `redisctl-mcp` through a trusted local flow and ensure the client can find
-it on PATH. Use a build containing the embedded skill work from main for the full
-setup/resource journey. The published `redisctl-mcp-v0.12.1` predates that work;
-its identical version string is not proof that it contains the new feature.
-The compatibility evidence below uses a build from source, not that release.
+Before enabling the plugin, install a trusted local `redisctl-mcp` release
+containing the server-side redaction fix for the Enterprise database list.
+The official [redisctl-mcp-v0.14.0 release](https://github.com/redis/redisctl/releases/tag/redisctl-mcp-v0.14.0)
+is the first tagged MCP release verified to contain [#1309](https://github.com/redis/redisctl/pull/1309)
+and includes embedded skills.
+
+Check the executable on the client's PATH before enabling either registration.
+Run this in your own terminal using the same PATH the client uses, or invoke
+the exact executable by absolute path. The command needs no credentials or
+Redis connection.
+
+```sh
+redisctl-mcp --version
+```
+
+The verified release prints `redisctl-mcp 0.14.0`. Confirm the binary came from
+a trusted installation and that the client resolves it. If you use another
+release, verify that it includes #1309. If you cannot establish the version,
+provenance, or the client's executable, leave the plugin disabled (or disable
+it if already enabled) and stop before running the Enterprise health check.
+The generated registrations resolve `redisctl-mcp` on PATH. Binary discovery,
+automatic version enforcement, and distribution are separate installation work.
 
 For new profiles, the companion `redisctl` CLI must also be installed. The user
 enters credentials via `redisctl profile init` in their own terminal, never in
@@ -88,9 +104,9 @@ does not run them; the installation fixture runs them only inside a disposable,
 network-disabled container with no personal configuration mounted.
 Inspect `/mcp` in a new local session and
 run the namespaced setup skill. Disable/uninstall using the client's plugin
-controls; preserve existing Redis profiles and credentials. Codex CLI 0.160.1
-has passed installed-cache launch and uninstall in the Linux fixture. Upgrade,
-rollback, model-driven skill use, and Desktop/IDE UI remain untested.
+controls; preserve existing Redis profiles and credentials. See the dated
+compatibility checkpoints for installed-cache launch and uninstall evidence.
+Upgrade, rollback, model-driven skill use, and Desktop/IDE UI remain untested.
 
 This local stdio package is not a hosted ChatGPT plugin. Current OpenAI public
 submission requires a remote HTTPS MCP endpoint or separately arranged local
@@ -180,16 +196,17 @@ search directory and marketplace files are preserved.
 Native Codex installation trial (requires Docker):
 
 ```sh
-docker build --platform linux/amd64 -t redisctl-plugin-codex-test:0.160.1 plugins/tests/codex-container
+docker build --platform linux/amd64 -t redisctl-plugin-codex-test:0.160.1-mcp0.14.0 plugins/tests/codex-container
 python3 plugins/tests/inspect_codex_install.py
 ```
 
-The test-only image pins Codex 0.160.1 and the published Linux musl MCP 0.12.1
-archive with its recorded SHA-256. Image building downloads developer test
-dependencies; this is not the plugin's consumer binary-delivery/trust mechanism.
-That server release lacks embedded skills, so this trial does not validate the
-new embedded-skill setup/resource journey. Native plugin skills are independent
-and are verified in the installed cache.
+The test-only image pins Codex 0.160.1 and verifies the published Linux musl
+redisctl-mcp 0.14.0 archive against the release SHA-256. The inspector requires
+the connected server to report `serverInfo.version` as `0.14.0` before recording
+a pass. The digest check applies to the fixture build, and the version check
+applies to the fixture connection. Consumer installs follow the prerequisite
+above. The inspector checks installed native plugin skills. Exercising the
+server's embedded skill resources and prompts requires separate validation.
 
 The runner mounts only this plugin directory read-only, disables network, drops
 capabilities, and uses disposable tmpfs state with a read-only container root.
@@ -213,8 +230,15 @@ are harness regressions, not native Windows/Linux install or isolation evidence.
 
 ## Evidence and limitations
 
-Compatibility checkpoints, 2026-10-09: macOS Apple Silicon host, plus Linux
-x86_64 Docker execution under emulation on that host where explicitly noted.
+On December 1, the isolated Linux x86_64 fixture installed the plugin in Codex
+CLI 0.160.1 and verified that the running server reported version 0.14.0. Three
+cached skills and 67 read-only tools were available. The policy probe passed,
+and uninstall removed the cached plugin and its runtime. The trial made no
+model requests or Redis connections. On macOS, Claude Code 2.1.327 reported the
+expected server health both with the executable installed and with it missing.
+
+The October 9 checks below ran on macOS Apple Silicon and, where noted, in
+Linux x86_64 Docker under emulation.
 
 | Check | Result |
 | --- | --- |
@@ -222,16 +246,16 @@ x86_64 Docker execution under emulation on that host where explicitly noted.
 | Claude inline component inventory | Three native skills, one MCP server, no hooks/agents |
 | Claude disposable local marketplace install → native MCP health → uninstall | Pass on 2.1.295; namespaced installed registration connects, source package preserved |
 | Codex CLI 0.160.1 local `plugin/read` | Three `redisctl-mcp:`-namespaced skills and `redisctl` server discovered |
-| Codex CLI 0.160.1 disposable Linux x86_64 install → cached MCP launch → uninstall | Pass: three enabled cached skills, 69 read-only tools, cached policy used, profile creation rejected, fresh runtime/cache removed |
+| Codex CLI 0.160.1 disposable Linux x86_64 install → cached MCP launch → uninstall with redisctl-mcp 0.12.1 | Pass: three enabled cached skills, 69 read-only tools, cached policy used, profile creation rejected, fresh runtime/cache removed |
 | Rust main-based stdio smoke, both generated configs | 69 read-only tools, 11 embedded skills, profile creation rejected |
 | Package moved to a directory containing spaces | Pass in both protocol smokes |
 | Hermetic generation/adapter regression suite | Pass |
 | Pure Rust package policy regression | Pass |
 
-Native inventory and direct protocol launch are separate evidence. Both client
-fixtures additionally prove native server startup through an installed registration;
-Codex also proves a policy tool call through its plugin-owned runtime. These are
-not skill execution through a model or onboarding against a real target.
+The historical client fixtures showed native server startup through installed
+registrations. The Codex trial also exercised a policy tool call through its
+plugin-owned runtime. The checks used no model-driven skill execution or live
+Redis onboarding.
 Secure setup, real approved connectivity, model-selected namespaced tools,
 missing-binary client UX, cache upgrade/rollback, Windows and native Desktop/IDE
 journeys, independent review and final-head CI reconciliation remain incomplete.

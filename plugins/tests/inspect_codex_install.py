@@ -11,7 +11,8 @@ import subprocess
 
 from smoke_stdio import RpcProcess, PROFILE_PROBE_ARGUMENTS, assert_profile_create_denied
 
-IMAGE = "redisctl-plugin-codex-test:0.160.1"
+MCP_VERSION = "0.14.0"
+IMAGE = f"redisctl-plugin-codex-test:0.160.1-mcp{MCP_VERSION}"
 PLUGIN_ID = "redisctl-mcp@redisctl-experimental"
 SKILLS = {"redisctl-mcp:data-explorer", "redisctl-mcp:enterprise-health-check",
           "redisctl-mcp:redisctl-setup"}
@@ -109,6 +110,12 @@ def native_trial():
         server = status["data"][0]
         assert server["name"] == "redisctl" and server["pluginId"] == PLUGIN_ID
         assert server["runtimeStatus"] == "connected"
+        server_version = (server.get("serverInfo") or {}).get("version")
+        if server_version != MCP_VERSION:
+            raise RuntimeError(
+                f"Expected connected redisctl-mcp {MCP_VERSION}, got {server_version!r}. "
+                "Rebuild the fixture image with the pinned release."
+            )
         tools = server["tools"]
         assert {"show_policy", "profile_list", "redis_ping", "get_license_usage"} <= tools.keys()
         assert not {"profile_create", "profile_delete", "redis_set", "redis_command",
@@ -123,7 +130,6 @@ def native_trial():
         denied = rpc.request("mcpServer/tool/call", {"threadId": thread, "server": server["name"],
                                                     "tool": "profile_create", "arguments": PROFILE_PROBE_ARGUMENTS}, allow_error=True)
         assert_profile_create_denied(denied)
-        server_version = server["serverInfo"]["version"]
         tool_count = len(tools)
     finally:
         if rpc is not None:
