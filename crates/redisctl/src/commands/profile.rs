@@ -1105,21 +1105,16 @@ async fn handle_remove(conn_mgr: &ConnectionManager, name: &str) -> Result<(), R
         return Ok(());
     }
 
-    // Remove the profile
     let mut config = conn_mgr.config.clone();
-    config.profiles.remove(name);
+    config.remove_profile(name);
 
-    // Clear defaults if this was a default profile
     if is_default_database {
-        config.default_database = None;
         println!("Default database profile cleared.");
     }
     if is_default_enterprise {
-        config.default_enterprise = None;
         println!("Default enterprise profile cleared.");
     }
     if is_default_cloud {
-        config.default_cloud = None;
         println!("Default cloud profile cleared.");
     }
 
