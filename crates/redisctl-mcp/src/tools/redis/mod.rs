@@ -115,7 +115,7 @@ pub fn sub_router(name: &str, state: Arc<AppState>) -> Option<McpRouter> {
 /// Resolve a Redis URL from the provided inputs.
 ///
 /// Resolution order:
-/// 1. If `url` is provided, use it directly (backward compatible)
+/// 1. If `url` is provided, require operator opt-in before using it directly
 /// 2. If `profile` is provided, resolve via profile system
 /// 3. Fall back to `state.database_url`
 pub(crate) fn resolve_redis_url(
@@ -124,6 +124,12 @@ pub(crate) fn resolve_redis_url(
     state: &AppState,
 ) -> Result<String, ToolError> {
     if let Some(url) = url {
+        if !state.policy().allows_database_url_override() {
+            return Err(ToolError::new(format!(
+                "{} Per-call Redis URL overrides are disabled; use the configured database URL or a configured profile",
+                crate::policy::POLICY_DENIED_PREFIX
+            )));
+        }
         return Ok(url);
     }
     if let Some(profile_name) = profile {
@@ -164,6 +170,8 @@ pub(crate) async fn get_connection(
         .await
         .map_err(|e| ToolError::new(format!("Connection failed: {}", e)))
 }
+
+const MEMORY_INTERPRETATION_NOTE: &str = "\n\nMemory interpretation: A high fragmentation ratio alone does not establish a memory problem. Consider absolute overhead in bytes, allocator metrics and prior peak usage, especially when current allocation is small.";
 
 /// Helper to format Redis values for display
 pub(crate) fn format_value(v: &redis::Value) -> String {
@@ -209,11 +217,17 @@ pub(crate) trait RedisResultExt<T> {
 impl<T> RedisResultExt<T> for Result<T, redis::RedisError> {
     fn tool_context(self, context: impl Into<String>) -> Result<T, tower_mcp::Error> {
         self.map_err(|err| {
-            tower_mcp::Error::Tool(ToolError::new(format!(
+            let mut message = format!(
                 "{}: {}",
                 context.into(),
                 describe_redis_error(&err)
-            )))
+            );
+            if err.code() == Some("WRONGTYPE") {
+                message.push_str(
+                    "\nHint: Check the affected key types with redis_type, if permitted, then use a command compatible with those types.",
+                );
+            }
+            tower_mcp::Error::Tool(ToolError::new(message))
         })
     }
 }
@@ -234,6 +248,52 @@ pub(crate) fn require_positive_ttl(seconds: i64, target: &str, remedy: &str) -> 
     ))
 }
 
+/// Refuse a sample size of zero before any key is scanned.
+///
+/// A sample size of 0 truncates the scanned keys to nothing, so `redis_hotkeys`
+/// would report "No keys found" for a pattern that does match.
+pub(crate) fn require_positive_sample_size(sample_size: usize) -> Result<(), String> {
+    if sample_size > 0 {
+        return Ok(());
+    }
+    Err(
+        "sample_size must be at least 1: a sample size of 0 samples no keys, which \
+         would be reported as no matches. Use a positive sample_size."
+            .to_string(),
+    )
+}
+
+/// Refuse a result limit of zero before any key is scanned.
+///
+/// A limit of 0 truncates every result to nothing, so `redis_keys` and `redis_scan`
+/// would report "No keys found" for a pattern that does match. The caller is told
+/// to pass a positive limit instead.
+pub(crate) fn require_positive_limit(limit: usize) -> Result<(), String> {
+    if limit > 0 {
+        return Ok(());
+    }
+    Err(
+        "limit must be at least 1: a limit of 0 returns no keys, which would be \
+         reported as no matches. Use a positive limit."
+            .to_string(),
+    )
+}
+
+/// Refuse a zero value for a named count parameter before it is sent to Redis.
+///
+/// Same idea as [`require_positive_limit`], for tools whose count parameter is not
+/// called `limit` (`count`): 0 makes Redis return nothing, which would be reported
+/// as "no results".
+pub(crate) fn require_positive_param(name: &str, value: usize) -> Result<(), String> {
+    if value > 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} must be at least 1: a value of 0 returns nothing, which would be \
+         reported as no results. Use a positive {name}."
+    ))
+}
+
 /// Build an MCP sub-router containing all Redis database tools
 pub fn router(state: Arc<AppState>) -> McpRouter {
     McpRouter::new()
@@ -246,6 +306,31 @@ pub fn router(state: Arc<AppState>) -> McpRouter {
         .merge(bulk::router(state.clone()))
         .merge(raw::router(state.clone()))
         .merge(aliases::router(state))
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{require_positive_limit, require_positive_param};
+
+    #[test]
+    fn zero_named_param_is_rejected() {
+        let msg = require_positive_param("count", 0).unwrap_err();
+        assert!(msg.contains("count must be at least 1"), "{msg}");
+        assert_eq!(require_positive_param("count", 5), Ok(()));
+    }
+
+    #[test]
+    fn zero_limit_is_rejected() {
+        let msg = require_positive_limit(0).unwrap_err();
+        assert!(msg.contains("limit must be at least 1"), "{msg}");
+    }
+
+    #[test]
+    fn positive_limits_are_accepted() {
+        for limit in [1, 100, usize::MAX] {
+            assert_eq!(require_positive_limit(limit), Ok(()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +355,9 @@ mod ttl_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wrongtype_tests;
 
 #[cfg(test)]
 mod error_format_tests {

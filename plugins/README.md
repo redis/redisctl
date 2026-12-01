@@ -130,6 +130,7 @@ Native Claude installation trial (macOS only, no model request):
 
 ```sh
 python3 plugins/tests/inspect_claude.py --binary target/debug/redisctl-mcp
+python3 plugins/tests/inspect_claude.py --missing-binary
 ```
 
 To exercise the Rust protocol from both generated configurations:
@@ -169,6 +170,12 @@ and keychain reads, `/usr/bin/security` execution, and writes outside the fixtur
 It uses bare mode and starts no model request. Canonical fixture paths are required
 for macOS sandbox subpath rules. This script fails rather than running unsandboxed
 or claiming support on another platform.
+The missing-binary trial launches Claude by absolute path with an empty executable
+search path. It requires a failed connection and an executable lookup error on the
+installed redisctl server's health row. Claude Code 2.1.327 labels the executable
+in that diagnostic as `stdio`. The fixture verifies the configured `redisctl-mcp`
+command separately. It also checks uninstall and verifies that the executable
+search directory and marketplace files are preserved.
 
 Native Codex installation trial (requires Docker):
 

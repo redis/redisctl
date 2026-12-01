@@ -38,6 +38,10 @@ name = "redis_stack_tools"
 required-features = ["database", "test-support"]
 
 [[test]]
+name = "redis_noop_live"
+required-features = ["database", "test-support"]
+
+[[test]]
 name = "strict_tool_inputs"
 required-features = ["test-support"]
 
@@ -54,12 +58,48 @@ name = "expire_ttl_guard"
 required-features = ["database", "test-support"]
 
 [[test]]
+name = "scan_json_alias"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "keys_limit_guard"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "ft_profile_format"
+required-features = ["database", "test-support"]
+
+[[test]]
 name = "json_empty_increment"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "ft_create_guidance"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "json_array_noop"
 required-features = ["database", "test-support"]
 
 [[test]]
 name = "zrange_pagination"
 required-features = ["database", "test-support"]
+
+[[test]]
+name = "config_set_guard"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "memory_guidance"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "ft_search_tag_guidance"
+required-features = ["database", "test-support"]
+
+[[test]]
+name = "tour_contract"
+required-features = ["test-support"]
 
 [dependencies]
 # MCP framework
@@ -67,7 +107,7 @@ tower-mcp = { version = "0.23.2", features = ["http", "dynamic-tools"] }
 schemars = "1.2"
 
 # Internal crates
-redisctl-core = { version = "0.13.0", path = "../redisctl-core" }
+redisctl-core = { version = "0.14.0", path = "../redisctl-core" }
 
 # External API clients (optional, gated by features)
 redis-cloud = { workspace = true, optional = true }

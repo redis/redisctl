@@ -3,6 +3,8 @@
 //! unlink, copy, dump, restore, randomkey, touch, incr, decr, append, strlen, getrange, setrange,
 //! setnx)
 
+use std::collections::HashSet;
+
 use tower_mcp::CallToolResult;
 
 use super::RedisResultExt;
@@ -53,19 +55,48 @@ fn default_limit() -> usize {
     100
 }
 
+/// Append SCAN results to `all_keys`, skipping keys already seen. SCAN may return the
+/// same key more than once across iterations, so duplicates must not count toward `limit`.
+fn extend_unique(all_keys: &mut Vec<String>, seen: &mut HashSet<String>, page: Vec<String>) {
+    for key in page {
+        if seen.insert(key.clone()) {
+            all_keys.push(key);
+        }
+    }
+}
+
+/// Truncate to `limit` and report whether more keys may exist (the scan did not finish,
+/// or collected keys were dropped by the truncation).
+fn finish_scan(all_keys: &mut Vec<String>, limit: usize, cursor: u64) -> bool {
+    let truncated = all_keys.len() > limit;
+    all_keys.truncate(limit);
+    truncated || cursor != 0
+}
+
+/// Hint appended to results when the listing is incomplete.
+fn more_keys_note(limit: usize) -> String {
+    format!(
+        "\n\nShowing the first {} key(s); more may exist. Raise `limit` or narrow the pattern to see them.",
+        limit
+    )
+}
+
 database_tool!(read_only, keys, "redis_keys",
     "List keys matching a pattern using SCAN (production-safe, non-blocking).",
     {
         /// Key pattern to match (default: "*")
         #[serde(default = "default_pattern")]
         pub pattern: String,
-        /// Maximum number of keys to return (default: 100)
+        /// Maximum number of keys to return (default: 100, must be at least 1)
         #[serde(default = "default_limit", deserialize_with = "serde_helpers::string_or_usize::deserialize")]
         pub limit: usize,
     } => |conn, input| {
+        super::require_positive_limit(input.limit).map_err(tower_mcp::Error::tool)?;
+
         // Use SCAN to safely iterate keys
         let mut cursor: u64 = 0;
         let mut all_keys: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
 
         loop {
             let (new_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -78,7 +109,7 @@ database_tool!(read_only, keys, "redis_keys",
                 .await
                 .tool_context("SCAN failed")?;
 
-            all_keys.extend(keys);
+            extend_unique(&mut all_keys, &mut seen, keys);
             cursor = new_cursor;
 
             if cursor == 0 || all_keys.len() >= input.limit {
@@ -86,18 +117,21 @@ database_tool!(read_only, keys, "redis_keys",
             }
         }
 
-        // Truncate to limit
-        all_keys.truncate(input.limit);
+        let more = finish_scan(&mut all_keys, input.limit, cursor);
 
         let output = if all_keys.is_empty() {
             format!("No keys found matching pattern '{}'", input.pattern)
         } else {
-            format!(
+            let mut out = format!(
                 "Found {} key(s) matching '{}'\n\n{}",
                 all_keys.len(),
                 input.pattern,
                 all_keys.join("\n")
-            )
+            );
+            if more {
+                out.push_str(&more_keys_note(input.limit));
+            }
+            out
         };
 
         Ok(CallToolResult::text(output))
@@ -105,20 +139,25 @@ database_tool!(read_only, keys, "redis_keys",
 );
 
 database_tool!(read_only, scan, "redis_scan",
-    "Scan keys with optional type filter. Prefer over redis_keys when filtering by type.",
+    "Scan keys with optional type filter. JSON keys accept json (ASCII case-insensitive) or ReJSON-RL. Prefer over redis_keys when filtering by type.",
     {
         /// Key pattern to match (default: "*")
         #[serde(default = "default_pattern")]
         pub pattern: String,
         /// Filter by key type (e.g., "string", "list", "set", "zset", "hash", "stream")
+        /// JSON keys accept "json" (ASCII case-insensitive) or native "ReJSON-RL".
+        /// Other type names are passed through unchanged.
         #[serde(default)]
         pub key_type: Option<String>,
-        /// Maximum number of keys to return (default: 100)
+        /// Maximum number of keys to return (default: 100, must be at least 1)
         #[serde(default = "default_limit", deserialize_with = "serde_helpers::string_or_usize::deserialize")]
         pub limit: usize,
     } => |conn, input| {
+        super::require_positive_limit(input.limit).map_err(tower_mcp::Error::tool)?;
+
         let mut cursor: u64 = 0;
         let mut all_keys: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
 
         loop {
             let mut cmd = redis::cmd("SCAN");
@@ -130,7 +169,11 @@ database_tool!(read_only, scan, "redis_scan",
 
             // Add TYPE filter if specified
             if let Some(ref key_type) = input.key_type {
-                cmd.arg("TYPE").arg(key_type);
+                cmd.arg("TYPE").arg(if key_type.eq_ignore_ascii_case("json") {
+                    "ReJSON-RL"
+                } else {
+                    key_type.as_str()
+                });
             }
 
             let (new_cursor, keys): (u64, Vec<String>) = cmd
@@ -138,7 +181,7 @@ database_tool!(read_only, scan, "redis_scan",
                 .await
                 .tool_context("SCAN failed")?;
 
-            all_keys.extend(keys);
+            extend_unique(&mut all_keys, &mut seen, keys);
             cursor = new_cursor;
 
             if cursor == 0 || all_keys.len() >= input.limit {
@@ -146,7 +189,7 @@ database_tool!(read_only, scan, "redis_scan",
             }
         }
 
-        all_keys.truncate(input.limit);
+        let more = finish_scan(&mut all_keys, input.limit, cursor);
 
         let type_info = input
             .key_type
@@ -160,13 +203,17 @@ database_tool!(read_only, scan, "redis_scan",
                 type_info, input.pattern
             )
         } else {
-            format!(
+            let mut out = format!(
                 "Found {} key(s){} matching '{}'\n\n{}",
                 all_keys.len(),
                 type_info,
                 input.pattern,
                 all_keys.join("\n")
-            )
+            );
+            if more {
+                out.push_str(&more_keys_note(input.limit));
+            }
+            out
         };
 
         Ok(CallToolResult::text(output))
@@ -927,3 +974,48 @@ database_tool!(write, setnx, "redis_setnx",
         }
     }
 );
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn keys(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn extend_unique_skips_repeated_keys() {
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        extend_unique(&mut all, &mut seen, keys(&["a", "b"]));
+        extend_unique(&mut all, &mut seen, keys(&["b", "c", "a"]));
+        assert_eq!(all, keys(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn finish_scan_reports_more_when_truncated() {
+        let mut all = keys(&["a", "b", "c"]);
+        assert!(finish_scan(&mut all, 2, 0));
+        assert_eq!(all, keys(&["a", "b"]));
+    }
+
+    #[test]
+    fn finish_scan_reports_more_when_cursor_not_exhausted() {
+        let mut all = keys(&["a", "b"]);
+        assert!(finish_scan(&mut all, 2, 17));
+    }
+
+    #[test]
+    fn finish_scan_complete_when_cursor_zero_and_within_limit() {
+        let mut all = keys(&["a", "b"]);
+        assert!(!finish_scan(&mut all, 2, 0));
+        assert_eq!(all, keys(&["a", "b"]));
+    }
+
+    #[test]
+    fn more_keys_note_mentions_limit() {
+        let note = more_keys_note(5);
+        assert!(note.contains("first 5 key(s)"));
+        assert!(note.contains("more may exist"));
+    }
+}

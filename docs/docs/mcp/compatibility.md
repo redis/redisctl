@@ -5,12 +5,12 @@ documented feature set. The all-features catalog is recorded in
 [`mcp-catalog-v1.json`](https://github.com/redis/redisctl/blob/main/crates/redisctl-mcp/tests/fixtures/mcp-catalog-v1.json)
 and checked in CI.
 
-The current all-features baseline contains 377 tools:
+The current all-features baseline contains 376 tools:
 
 | Toolset | Tools |
 | --- | ---: |
 | Cloud | 150 |
-| Enterprise | 85 |
+| Enterprise | 84 |
 | Database | 132 |
 | App/profile | 8 |
 | System | 2 |
@@ -92,7 +92,7 @@ The change in [PR #1225](https://github.com/redis/redisctl/pull/1225) intentiona
 tightens input acceptance before 1.0. Unknown properties in application tool inputs and typed
 nested argument objects now produce an `Invalid input: unknown field ...` error instead of being
 silently ignored. This is a breaking input-acceptance change, not merely an additive schema
-refresh. It affects 375 application/tool inputs in this baseline; the two system tools are
+refresh. It affects application/tool inputs; the two system tools are
 unchanged. It does not change safety tiers or authorize additional operations.
 
 Clients adopting a build with this change should:
@@ -137,6 +137,28 @@ This pre-1.0 decision does not weaken the 1.x compatibility rules above. Release
 the change keep their existing behavior; check the release notes and discovered schemas when
 upgrading.
 
+### Credential values in database read responses
+
+Enterprise `list_enterprise_databases` and `get_enterprise_database` now replace populated
+`authentication_redis_pass`, `authentication_admin_pass`, and `authentication_sasl_pass` values
+with `[REDACTED]` before constructing either MCP text or structured content. Database identifiers,
+health/security flags, usernames, filtering and result counts remain available. Null and empty
+credential values retain their existing representation, so an unset credential is not reported
+as a populated one. Existing nested credential-name and Redis URL redaction is also applied.
+
+`redis_config_get` similarly redacts populated `requirepass`, `masterauth`, `tls-key-file-pass`,
+and `tls-client-key-file-pass` values. Redaction uses the returned parameter names, including
+wildcard results; parameter labels/counts, empty values and non-secret configuration values
+remain available. These names cover the sensitive password/passphrase parameters in Redis 8.2;
+they are not a promise that arbitrary module configuration or all future parameters are safe.
+
+This is intentional output-compatibility tightening. Clients must treat `[REDACTED]` as a display
+marker, never as a reusable credential. Workflows that previously retrieved credentials through
+these MCP reads must use a separate authorized credential-management channel. There is no
+model-visible secret-display override. This change does not modify CLI/API-client output,
+credential storage, audit behavior, tool schemas, policy tiers or connection selection, nor does
+it certify other read-only tools or raw API responses as secret-free.
+
 ### Security exception: arbitrary Redis command surfaces
 
 `redis_alias_run` was previously advertised as read-only and idempotent, and `redis_bulk_load` as
@@ -163,6 +185,17 @@ Clients migrating from the earlier catalog should account for these changes:
 
 This exception makes the catalog more restrictive to close an authorization bypass. It does not
 rename or remove a tool or change its input schema.
+
+### Pre-1.0 migration: unsupported alert acknowledgement
+
+`acknowledge_enterprise_alert` is removed from the catalog. Its
+`DELETE /v1/alerts/{uid}` route does not exist in the Enterprise REST API, which has no
+documented alert acknowledgement operation to substitute. This is an intentional breaking
+catalog removal before 1.0.
+
+Clients must refresh `tools/list` and remove calls to this tool from saved workflows. Use
+`list_alerts` to read the current cluster alert states. The remaining Enterprise observability
+tools remain available under their existing policy tiers.
 
 ## Reviewing an intentional catalog change
 

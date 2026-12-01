@@ -74,6 +74,12 @@ pub enum InitError {
     #[error("cannot complete {label}: .env needs {needed}.")]
     ProductIncomplete { label: String, needed: String },
 
+    #[error(
+        "{label} endpoint must use https:// (plain http is only allowed for localhost), got {}.",
+        mask_url(.url)
+    )]
+    InsecureProductEndpoint { label: String, url: String },
+
     #[error("nothing to complete: .env has no Redis database or Redis Iris product setup.")]
     NothingToComplete,
 }
@@ -389,6 +395,9 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
         options.agents.as_deref(),
         &project::detect_agents(&options.cwd),
     );
+    if agents.contains(&Agent::Claude) {
+        project_skill::refuse_link_parents(&options.cwd)?;
+    }
 
     let mut file_actions = Vec::new();
     // First, so `.env` is ignored before a credential lands in it.

@@ -35,6 +35,41 @@ fn default_paths() -> Vec<String> {
     vec!["$".to_string()]
 }
 
+fn decode_numincrby_reply(reply: redis::Value) -> redis::RedisResult<String> {
+    match reply {
+        // RESP3 uses native arrays even for legacy paths; RESP2 returns JSON text.
+        redis::Value::Array(items) => {
+            let values = items
+                .into_iter()
+                .map(|item| match item {
+                    redis::Value::Nil => Ok(serde_json::Value::Null),
+                    redis::Value::Int(value) => Ok(serde_json::Value::Number(value.into())),
+                    redis::Value::Double(value) => serde_json::Number::from_f64(value)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| {
+                            redis::RedisError::from((
+                                redis::ErrorKind::TypeError,
+                                "Non-finite JSON.NUMINCRBY array number",
+                            ))
+                        }),
+                    _ => Err(redis::RedisError::from((
+                        redis::ErrorKind::TypeError,
+                        "Unexpected JSON.NUMINCRBY array member",
+                    ))),
+                })
+                .collect::<redis::RedisResult<Vec<_>>>()?;
+            Ok(serde_json::Value::Array(values).to_string())
+        }
+        // Preserve bulk-string bytes, scalar formatting and legacy decode errors.
+        reply => redis::from_owned_redis_value(reply),
+    }
+}
+
+fn array_mutation_noop(result: &redis::Value) -> bool {
+    matches!(result, redis::Value::Nil)
+        || matches!(result, redis::Value::Array(items) if items.iter().all(|item| matches!(item, redis::Value::Nil)))
+}
+
 // ---------------------------------------------------------------------------
 // Read-only tools
 // ---------------------------------------------------------------------------
@@ -269,24 +304,33 @@ database_tool!(write, json_numincrby, "redis_json_numincrby",
         /// Amount to increment by (can be negative)
         pub value: f64,
     } => |conn, input| {
-        let result: String = redis::cmd("JSON.NUMINCRBY")
+        let result: redis::Value = redis::cmd("JSON.NUMINCRBY")
             .arg(&input.key)
             .arg(&input.path)
             .arg(input.value)
             .query_async(&mut conn)
             .await
             .tool_context("JSON.NUMINCRBY failed")?;
+        let native_array = matches!(&result, redis::Value::Array(_));
+        let result = decode_numincrby_reply(result)
+            .tool_context("JSON.NUMINCRBY failed")?;
 
-        if input.path.starts_with('$')
-            && matches!(
-                serde_json::from_str::<serde_json::Value>(&result),
-                Ok(serde_json::Value::Array(values)) if values.is_empty()
-            )
+        if (native_array || input.path.starts_with('$'))
+            && let Ok(serde_json::Value::Array(values)) =
+                serde_json::from_str::<serde_json::Value>(&result)
         {
-            return Ok(CallToolResult::text(format!(
-                "Nothing incremented: path '{}' matched no values",
-                input.path
-            )));
+            let reason = if values.is_empty() {
+                Some("no values")
+            } else if values.iter().all(serde_json::Value::is_null) {
+                Some("no numeric values")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Ok(CallToolResult::text(format!(
+                    "Nothing incremented: path '{}' matched {reason}", input.path
+                )));
+            }
         }
 
         Ok(CallToolResult::text(format!(
@@ -319,6 +363,12 @@ database_tool!(write, json_arrappend, "redis_json_arrappend",
             .query_async(&mut conn)
             .await
             .tool_context("JSON.ARRAPPEND failed")?;
+
+        if array_mutation_noop(&result) {
+            return Ok(CallToolResult::text(format!(
+                "Nothing appended: no array values matched '{}' at '{}'", input.key, input.path
+            )));
+        }
 
         Ok(CallToolResult::text(format!(
             "New array length: {}", format_value(&result)
@@ -354,6 +404,12 @@ database_tool!(write, json_arrinsert, "redis_json_arrinsert",
             .await
             .tool_context("JSON.ARRINSERT failed")?;
 
+        if array_mutation_noop(&result) {
+            return Ok(CallToolResult::text(format!(
+                "Nothing inserted: no array values matched '{}' at '{}'", input.key, input.path
+            )));
+        }
+
         Ok(CallToolResult::text(format!(
             "New array length: {}", format_value(&result)
         )))
@@ -375,6 +431,14 @@ database_tool!(write, json_toggle, "redis_json_toggle",
             .query_async(&mut conn)
             .await
             .tool_context("JSON.TOGGLE failed")?;
+
+        if matches!(&result, redis::Value::Nil)
+            || matches!(&result, redis::Value::Array(items) if items.iter().all(|item| matches!(item, redis::Value::Nil)))
+        {
+            return Ok(CallToolResult::text(format!(
+                "Nothing toggled: no boolean values matched '{}' at '{}'", input.key, input.path
+            )));
+        }
 
         Ok(CallToolResult::text(format!(
             "Toggled '{}' at '{}': {}", input.key, input.path, format_value(&result)
@@ -509,6 +573,12 @@ database_tool!(destructive, json_arrtrim, "redis_json_arrtrim",
             .query_async(&mut conn)
             .await
             .tool_context("JSON.ARRTRIM failed")?;
+
+        if array_mutation_noop(&result) {
+            return Ok(CallToolResult::text(format!(
+                "Nothing trimmed: no array values matched '{}' at '{}'", input.key, input.path
+            )));
+        }
 
         Ok(CallToolResult::text(format!(
             "Trimmed array at '{}': new length {}", input.path, format_value(&result)
