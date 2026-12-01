@@ -273,10 +273,11 @@ All fields are optional. An empty file is equivalent to the default read-only po
 
 ### Per-call Redis URLs
 
-The legacy database tools retain their optional `url` input, but reject an explicit
-per-call URL by default, before profile resolution or connection/cache access.
-Configure a startup target with `--database-url` or `REDIS_URL`, or select a
-configured profile with the tool's `profile` input.
+The legacy database tools retain their optional `url` input. By default, they
+reject explicit per-call URLs before profile resolution or connection cache
+access. Supply credentials through the operator-configured startup URL
+(`--database-url` or `REDIS_URL`) or a configured database profile. A tool call
+can select a configured profile with its `profile` input.
 
 Operators who need the legacy URL precedence can enable it in the policy file:
 
@@ -285,12 +286,22 @@ Operators who need the legacy URL precedence can enable it in the policy file:
 allow_url_override = true
 ```
 
-With this setting, an explicit tool `url` takes precedence over `profile` and the
-startup target. The setting is independent of safety tiers and tool allow lists:
-`tier = "full"` and an explicit tool allow do not enable URL overrides. Tool
-arguments cannot change the setting. It is honored only in `[database]`; the
-experimental `redis-mcp` backend keeps its fixed-target contract. `show_policy`
-reports the resolved setting as `database_url_override_allowed`.
+With this setting, a valid, credential-free tool `url` takes precedence over
+`profile` and the startup target. Credentials in URL userinfo or query
+parameters, including `user` and `pass` for Unix sockets, cause a policy denial
+before connection or cache access. Redis connection options such as the
+database number and protocol remain available. The `redis_command` preview
+validates explicit URLs before returning them and never selects a target.
+
+The setting is independent of safety tiers and tool allow lists. Operators set
+it in `[database]`. The experimental `redis-mcp` backend uses a fixed target.
+`show_policy` reports the setting as `database_url_override_allowed`.
+
+The legacy backend retains up to 16 cached database connections per server
+state, keyed by resolved URL. Inserting a connection into a full cache evicts
+the oldest cached insertion. Calls that already hold a connection can continue
+using it. The host checks a cached connection before reuse and reconnects if
+the check fails.
 
 ### Evaluation Order
 

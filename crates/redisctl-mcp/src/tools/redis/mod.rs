@@ -35,10 +35,11 @@ pub use structures::*;
 
 use std::sync::Arc;
 
+use redis::IntoConnectionInfo;
 use tower_mcp::{McpRouter, ToolError};
 
 use super::SubModule;
-use crate::audit::{DatabaseTarget, record_database_target};
+use crate::audit::{DatabaseTarget, is_redis_url_credential_key, record_database_target};
 use crate::state::AppState;
 
 /// Sub-modules within the Database (Redis) toolset, each with its own tool names and router.
@@ -113,12 +114,34 @@ pub fn sub_router(name: &str, state: Arc<AppState>) -> Option<McpRouter> {
     }
 }
 
+fn validate_per_call_redis_url(url: &str) -> Result<(), ToolError> {
+    let invalid_url = || {
+        record_database_target(DatabaseTarget::ResolutionFailed);
+        ToolError::new("Invalid per-call Redis URL")
+    };
+    let parsed = redis::parse_redis_url(url).ok_or_else(invalid_url)?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed
+            .query_pairs()
+            .any(|(key, _)| is_redis_url_credential_key(&key))
+    {
+        return Err(ToolError::new(format!(
+            "{} Per-call Redis URL credentials are forbidden; use the configured database URL or a configured profile",
+            crate::policy::POLICY_DENIED_PREFIX
+        )));
+    }
+    parsed.into_connection_info().map_err(|_| invalid_url())?;
+    Ok(())
+}
+
 /// Resolve a Redis URL from the provided inputs.
 ///
 /// Resolution order:
-/// 1. If `url` is provided, require operator opt-in before using it directly
+/// 1. If `url` is provided, require operator opt-in and a credential-free URL
 /// 2. If `profile` is provided, resolve via profile system
 /// 3. Fall back to `state.database_url`
+/// 4. Otherwise resolve the selected or default database profile
 pub(crate) fn resolve_redis_url(
     url: Option<String>,
     profile: Option<&str>,
@@ -131,6 +154,7 @@ pub(crate) fn resolve_redis_url(
                 crate::policy::POLICY_DENIED_PREFIX
             )));
         }
+        validate_per_call_redis_url(&url)?;
         record_database_target(DatabaseTarget::Redacted);
         return Ok(url);
     }

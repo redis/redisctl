@@ -87,18 +87,20 @@ connection attempt, so a connection or command error can still carry a target.
 |-------|---------|
 | `profile:<name>` | The selected configured profile resolved successfully. Names must be 1–64 ASCII characters, start with a letter or digit, and contain only letters, digits, underscores, or hyphens. Use non-sensitive profile names. |
 | `configured_url` | The process-selected URL. This source label identifies one fixed URL within the process. |
-| `redacted` | A permitted per-call URL or a resolved profile whose name falls outside the allowed format. |
-| `resolution_failed` | Legacy target resolution failed, including when no default target was available. |
-| `unresolved` | Policy denied the call before target selection. |
+| `redacted` | A selected credential-free per-call URL or a resolved profile whose name falls outside the allowed format. |
+| `resolution_failed` | Legacy target resolution failed, such as when a per-call URL was malformed or no default target was available. |
+| `unresolved` | Policy denied the call before target selection, including when a per-call URL override was disabled or contained credentials. |
 
 Other calls that stop before selection or never select a target omit the field.
 For example, a database call with invalid tool arguments fails before selection.
 Other toolsets omit the field.
 
 Legacy selection checks a per-call URL first, then an explicit profile, then
-the process-configured URL and the default profile path. The pilot reports its
-startup-resolved target after the executor's policy check. Neither backend
-looks up a target for audit logging.
+the process-configured URL and the default profile path. Credential rejections
+produce `tool_denied` events. Malformed URLs produce `tool_error` events with
+a fixed diagnostic. Audit arguments replace both `url` and `profile` selectors
+with redaction markers. The pilot reports its startup-resolved target after
+the executor's policy check.
 
 ### With Arguments
 

@@ -415,6 +415,12 @@ fn is_sensitive_field(name: &str, redact_fields: &[String]) -> bool {
             .any(|field| normalize_field_name(field) == normalized)
 }
 
+pub(crate) fn is_redis_url_credential_key(key: &str) -> bool {
+    let normalized = normalize_field_name(key);
+    ALWAYS_REDACT_FIELDS.contains(&normalized.as_str())
+        || matches!(normalized.as_str(), "pass" | "user" | "username")
+}
+
 fn sanitize_redis_url(value: &str) -> String {
     let trimmed = value.trim();
     let lowercase = trimmed.to_ascii_lowercase();
@@ -450,12 +456,7 @@ fn sanitize_redis_url(value: &str) -> String {
     let query = parsed
         .query_pairs()
         .map(|(key, value)| {
-            let sensitive = is_sensitive_field(&key, &[])
-                || matches!(
-                    normalize_field_name(&key).as_str(),
-                    "pass" | "user" | "username"
-                );
-            if sensitive {
+            if is_redis_url_credential_key(&key) {
                 changed = true;
                 (key.into_owned(), "redacted".to_string())
             } else {
@@ -804,30 +805,6 @@ mod tests {
     }
 
     #[cfg(feature = "database")]
-    fn rerun_with_fixture_credentials(test: &str) -> bool {
-        // Profile resolution prefers process overrides to the offline fixture.
-        let overrides = ["REDIS_HOST", "REDIS_USERNAME", "REDIS_PASSWORD"];
-        if overrides
-            .iter()
-            .all(|name| std::env::var_os(name).is_none())
-        {
-            return false;
-        }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", &format!("audit::tests::{test}")]);
-        for name in overrides {
-            child.env_remove(name);
-        }
-        let output = child.output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}"
-        );
-        true
-    }
-
-    #[cfg(feature = "database")]
     fn legacy_audit_state(configured_url: bool, allow_override: bool) -> Arc<crate::AppState> {
         use redisctl_core::{Config, DeploymentType, Profile, ProfileCredentials};
 
@@ -889,7 +866,10 @@ mod tests {
     async fn legacy_audit_uses_selected_target_and_redacts_selectors() {
         use crate::tools::redis::ping;
 
-        if rerun_with_fixture_credentials("legacy_audit_uses_selected_target_and_redacts_selectors")
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::legacy_audit_uses_selected_target_and_redacts_selectors",
+        )
+        .await
         {
             return;
         }
@@ -904,7 +884,7 @@ mod tests {
                     json!({"profile": "unsafe/profile-secret"}),
                     json!({"profile": "missing-secret"}),
                     json!({"profile": "unusable-cache"}),
-                    json!({"url": "redis://override-endpoint.invalid/0", "profile": "cache-west"}),
+                    json!({"url": "redis://127.0.0.1:0/override-endpoint-marker", "profile": "cache-west"}),
                     json!({"url": {"malformed-url-secret": true}, "profile": ["malformed-profile-secret"]}),
                 ],
             )
@@ -940,7 +920,7 @@ mod tests {
                 "credential-marker",
                 "missing-secret",
                 "unusable-cache",
-                "override-endpoint.invalid",
+                "override-endpoint-marker",
                 "malformed-url-secret",
             ] {
                 assert!(
@@ -955,26 +935,47 @@ mod tests {
         let (_, logs) = run_audited_tool(
             ping(legacy_audit_state(false, true)),
             AuditLevel::All,
-            false,
+            true,
             vec![
                 json!({}),
-                json!({"url": "malformed-override", "profile": "cache-west"}),
+                json!({"url": "malformed-override-marker", "profile": "cache-west"}),
+                json!({"url": "redis://fixture-user:fixture-pass@127.0.0.1:0/fixture-db", "profile": "cache-west"}),
+                json!({"url": "unix://fixture-socket/tmp/unused?%70ass=fixture-unix-pass"}),
             ],
         )
         .await;
         let records = audit_records(&logs);
-        assert_eq!(records.len(), 2, "{logs}");
-        assert_eq!(
-            records[0]["fields"]["database_target"],
-            "profile:cache-east"
-        );
-        assert_eq!(records[1]["fields"]["database_target"], "redacted");
+        let expected = [
+            ("tool_error", "profile:cache-east"),
+            ("tool_error", "resolution_failed"),
+            ("tool_denied", "unresolved"),
+            ("tool_denied", "unresolved"),
+        ];
+        assert_eq!(records.len(), expected.len(), "{logs}");
+        for (record, (event, target)) in records.iter().zip(expected) {
+            assert_eq!(record["fields"]["event"], event, "{logs}");
+            assert_eq!(record["fields"]["database_target"], target, "{logs}");
+        }
+        for marker in [
+            "malformed-override-marker",
+            "fixture-user",
+            "fixture-pass",
+            "127.0.0.1:0",
+            "fixture-socket",
+            "fixture-unix-pass",
+        ] {
+            assert!(!logs.contains(marker), "{logs}");
+        }
     }
 
     #[cfg(feature = "database")]
     #[tokio::test]
     async fn audit_targets_are_isolated_across_interleaved_calls() {
-        if rerun_with_fixture_credentials("audit_targets_are_isolated_across_interleaved_calls") {
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::audit_targets_are_isolated_across_interleaved_calls",
+        )
+        .await
+        {
             return;
         }
         let state = legacy_audit_state(false, false);
@@ -1146,9 +1147,11 @@ mod tests {
     #[cfg(feature = "database-mcp-pilot")]
     #[tokio::test]
     async fn pilot_executor_records_its_fixed_target_after_authorization() {
-        if rerun_with_fixture_credentials(
-            "pilot_executor_records_its_fixed_target_after_authorization",
-        ) {
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::pilot_executor_records_its_fixed_target_after_authorization",
+        )
+        .await
+        {
             return;
         }
         for (profile, visible, expected) in [
