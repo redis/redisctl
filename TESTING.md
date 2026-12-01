@@ -5,7 +5,7 @@ which suites are gated behind Docker, and what CI enforces on a pull request.
 
 ## Quick reference
 
-The three commands that mirror the fast CI gate:
+Run these checks locally.
 
 ```bash
 cargo fmt --all -- --check
@@ -13,14 +13,15 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-Everything those commands run is hermetic: no Docker, no credentials, no network. The live
-suites described below are `#[ignore]`d and are skipped unless you ask for them with
-`-- --ignored`.
+Routine tests can use local mock servers and need neither Docker nor live account
+credentials. Cargo may need network access to fetch dependencies. By default, Cargo
+skips tests marked `#[ignore]`; use `-- --ignored` to select them.
 
 ## Prerequisites
 
-- Rust stable. The workspace MSRV is 1.90 (`rust-version` in the root `Cargo.toml`).
-- Docker, only for the live suites in [Tier 4](#tier-4-live-docker-suites).
+- Rust stable. The workspace minimum is 1.90 (`rust-version` in [Cargo.toml](Cargo.toml)).
+- Docker for the live suites in [Tier 4](#tier-4-live-docker-suites). The Enterprise
+  demo tests also use `curl` to probe the cluster.
 
 ## Test tiers
 
@@ -43,7 +44,9 @@ target, so `--lib` errors there; `redisctl-core` has no bin. `--bins` matters fo
 
 ### Tier 2: integration tests
 
-Files under `crates/*/tests/`, compiled as separate test binaries:
+Representative integration tests from the [CLI](crates/redisctl/tests),
+[core](crates/redisctl-core/tests), and [MCP](crates/redisctl-mcp/tests) test directories,
+compiled as separate test binaries.
 
 | File | Covers |
 | --- | --- |
@@ -60,7 +63,8 @@ cargo test --workspace --test '*' --all-features
 
 ### Tier 3: MCP request-shape tests
 
-`crates/redisctl-mcp/tests/cloud_tools.rs` and `enterprise_tools.rs` drive the MCP tools
+[`cloud_tools.rs`](crates/redisctl-mcp/tests/cloud_tools.rs) and
+[`enterprise_tools.rs`](crates/redisctl-mcp/tests/enterprise_tools.rs) drive the MCP tools
 against [wiremock](https://docs.rs/wiremock) servers. They assert on the exact request a
 tool produces (path, query string, JSON body) and on how it parses the response, so a
 breaking change in an upstream API client surfaces as a failing assertion rather than a
@@ -73,8 +77,9 @@ cargo test --package redisctl-mcp --test enterprise_tools --all-features
 
 ### Tier 4: live Docker suites
 
-These are marked `#[ignore]` and never run in pull-request CI. They need a Docker daemon and,
-for the Enterprise suites, a running demo cluster.
+These live tests are marked `#[ignore]`. The Linux integration job runs selected Redis
+and Redis Stack cases in pull-request CI. The broader runs below need a Docker daemon
+and, for the Enterprise suites, a running demo cluster.
 
 #### Redis and Redis Stack
 
@@ -96,14 +101,16 @@ REUSE_CONTAINERS=1 cargo test -p redisctl-mcp --test redis_tools --all-features 
 
 #### Redis Enterprise
 
-Start the demo cluster first and wait for the init container to finish provisioning:
+Start the [demo cluster](docker/docker-compose.enterprise-demo.yml) first and wait for
+the init container to finish provisioning.
 
 ```bash
 docker compose -f docker/docker-compose.enterprise-demo.yml up -d
 docker compose -f docker/docker-compose.enterprise-demo.yml logs -f redis-enterprise-init
 ```
 
-The compose file provisions the cluster and sets the credentials the tests expect:
+The Compose file provisions the cluster. The CLI fixture supplies these variables
+to its subprocesses. The MCP fixture uses the local demo endpoint and credentials directly.
 
 | Variable | Value |
 | --- | --- |
@@ -116,7 +123,7 @@ Then run the suites:
 
 ```bash
 # MCP tools against the live cluster
-cargo test -p redisctl-mcp --features enterprise \
+cargo test -p redisctl-mcp --features enterprise,test-support \
   --test enterprise_mcp_docker_integration_tests \
   -- --ignored --test-threads=1
 
@@ -134,47 +141,69 @@ Tear down when you are done:
 docker compose -f docker/docker-compose.enterprise-demo.yml down -v
 ```
 
-Both Enterprise suites probe the cluster before doing anything and return early with a
+Both Enterprise suites probe the cluster and return early with a
 `Skipping: Docker Redis Enterprise not available` message on stderr if it does not respond.
-An `--ignored` run against a stopped cluster therefore reports passes with skip messages
-rather than a wall of failures. Use `--nocapture` if you want to see those messages.
+Use `--nocapture` to check for these skips even when Cargo reports a pass.
 
 ## Feature flags
 
 `redisctl-mcp` gates code behind `cloud`, `enterprise`, `database`, `http`, and
-`secure-storage`, all on by default. Tests are gated to match: `redis_tools.rs` and
-`redis_stack_tools.rs` are `#![cfg(feature = "database")]`, and
-`enterprise_mcp_docker_integration_tests.rs` is `#![cfg(feature = "enterprise")]`. A test
-file whose feature is off compiles to an empty binary and silently passes, so use
-`--all-features` when you want to be sure a suite actually ran.
+`secure-storage`, all on by default. The [MCP manifest](crates/redisctl-mcp/Cargo.toml)
+also declares `required-features` for integration targets. Both `test-support` and
+`database-mcp-pilot` are opt-in. The pilot integration target uses a source-level
+feature gate and runs zero tests without `database-mcp-pilot`.
+
+Among the manifest-gated targets,
+`redis_tools` and `redis_stack_tools` require `database` and `test-support`, while
+`enterprise_mcp_docker_integration_tests` requires `enterprise` and `test-support`.
+Use `--all-features` or enable the features required by the target and its source-level
+`#![cfg(...)]` attributes. A source-level gate can leave a test binary with zero tests.
 
 ## What CI enforces
 
-`.github/workflows/ci.yml` runs on every pull request, including documentation-only and
-stacked ones, so the `CI Status` check is always emitted.
+[CI](.github/workflows/ci.yml) runs on every pull request, including documentation-only and
+stacked ones, on merge groups requesting checks, and on pushes to `main` that pass its path filter.
 
-| Job | Command | Required |
+| Job | Command | Required by `CI Status` |
 | --- | --- | --- |
-| Quick Checks | `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` | yes |
+| Quick Checks | `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo check -p redisctl-core` | yes |
 | Unit Tests (per package) | `cargo test --package <pkg> <targets> --all-features` | yes |
-| Integration Tests | `cargo test --workspace --test '*' --all-features` | yes |
-| Build (ubuntu) | `cargo build --release --bin redisctl` plus the full test run | yes |
+| Integration Tests | `cargo test --workspace --test '*' --all-features` plus selected ignored tests | yes |
+| Build (ubuntu) | `cargo build --release --bin redisctl` and `cargo test --workspace --all-features` (including doctests) | yes |
+| npm Wrapper Tests | `npm test` in [npm/redisctl](npm/redisctl) | yes |
+| Security Audit | `cargo audit --deny warnings` | yes |
+| Cargo Deny | `cargo deny --all-features check` for advisories, bans, licenses, and sources | yes |
 | Build (macOS, Windows) | `cargo build --release --bin redisctl` | no, `continue-on-error` |
-| Code Coverage | `cargo tarpaulin`, uploaded to Codecov | `main` only |
+| Code Coverage | `cargo tarpaulin --workspace --all-features --out xml --timeout 300` and Codecov on `refs/heads/main` after unit and integration tests | no |
 
-`CI Status` is the aggregate gate. It requires Quick Checks, all Unit Tests, and Integration
-Tests to succeed; non-Linux build failures do not block it.
+`CI Status` requires all jobs marked yes to succeed.
 
-Three more workflows run alongside:
+The Linux integration job explicitly selects ignored Redis JSON and Search regressions,
+selected cases from the [Redis](crates/redisctl-mcp/tests/redis_tools.rs) and
+[Redis Stack](crates/redisctl-mcp/tests/redis_stack_tools.rs) suites, fixed-target
+[MCP pilot tests](crates/redisctl-mcp/tests/database_pilot.rs), and
+[extended-attribute tests](crates/redisctl/tests/unix_xattr_roundtrip.rs) on `/dev/shm`.
+See `test-integration` in [CI](.github/workflows/ci.yml) for the exact targets, filters,
+and fixtures. The pilot uses local `redis-server` and `redis-cli`. Its TLS fixture also
+requires OpenSSL and a TLS-enabled server. The extended-attribute suite needs a
+filesystem with large xattr support. Set `REDISCTL_XATTR_TEST_DIR` to override the
+default temporary directory.
 
-- `docs.yml` -- markdownlint, a strict MkDocs build, a link check, and `cargo doc --workspace
-  --no-deps --all-features`. Only the MkDocs build is fatal; the lint and link checks are
-  `continue-on-error`.
-- `cargo-deny.yml` -- license and advisory checks, also weekly on a schedule.
-- `security.yml` -- `cargo audit`, also nightly on a schedule.
+- [Documentation](.github/workflows/docs.yml) filters by path on pull requests and
+  pushes to `main`. Markdown lint and link check steps allow failure. Rust documentation
+  runs `cargo doc -p redisctl-mcp --no-deps` and `cargo doc --workspace --no-deps --all-features`,
+  both with `RUSTDOCFLAGS="-D warnings"`. Rustdoc errors fail that job.
+  `Documentation Status` reports all four job results and requires only the strict MkDocs
+  build to succeed.
+- [Cargo Deny](.github/workflows/cargo-deny.yml) and [Security Audit](.github/workflows/security.yml)
+  are called by CI and also run on weekly and daily schedules, respectively.
 
-No CI job runs the Tier 4 suites. Validate those locally before changing anything that talks
-to a live cluster.
+For a manual smoke check, use an authorized Enterprise test cluster or Cloud test account
+to verify authentication and a read-only operation, such as listing databases or subscriptions.
+See the [CLI quickstart](docs/docs/getting-started/quickstart.md) and the
+[Enterprise](docs/docs/mcp/enterprise-quickstart.md) or [Cloud MCP quickstart](docs/docs/mcp/cloud-quickstart.md).
+For a packaged release candidate, check the installed artifact's version and help on the
+target platform and repeat the read-only check with that artifact.
 
 ## Adding tests
 
@@ -184,7 +213,7 @@ to a live cluster.
   behavior cannot be represented faithfully by a mock, such as server-side state transitions
   or genuine async task polling.
 - Mark anything that needs Docker `#[ignore = "Requires Docker"]` (or a more specific reason)
-  so it stays out of pull-request CI.
+  so routine Cargo test runs skip it.
 - When you fix a polling, workflow, or output-format bug, add the regression test in the same
   pull request.
 
