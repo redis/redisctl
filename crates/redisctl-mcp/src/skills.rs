@@ -31,8 +31,16 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../skills/enterprise-health-check/SKILL.md"),
     ),
     (
+        "expert-json",
+        include_str!("../skills/expert-json/SKILL.md"),
+    ),
+    (
         "expert-search",
         include_str!("../skills/expert-search/SKILL.md"),
+    ),
+    (
+        "expert-streams",
+        include_str!("../skills/expert-streams/SKILL.md"),
     ),
     (
         "index-ab-test",

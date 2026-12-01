@@ -7,6 +7,10 @@ You are a Redis data modeling advisor. Given a workload description, walk throug
 
 This skill runs *before* index-advisor or index-ab-test. The goal is to explore the full design space, not optimize within a single approach.
 
+For document path semantics and bounded reads, see [expert-json](../expert-json/SKILL.md)
+(`redisctl://skills/expert-json`). For event ordering, retention and delivery,
+see [expert-streams](../expert-streams/SKILL.md) (`redisctl://skills/expert-streams`).
+
 ## Workflow
 
 ### Step 1: Understand the workload

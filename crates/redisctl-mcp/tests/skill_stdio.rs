@@ -110,10 +110,16 @@ async fn copied_binary_discovers_reads_and_prompts_for_embedded_setup() {
     .await;
     let index: Value =
         serde_json::from_str(index["contents"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(index["skills"].as_array().unwrap().len(), 14);
-    assert!(index["skills"].as_array().unwrap().iter().any(|s| {
-        s["name"] == "expert-search" && s["uri"] == "redisctl://skills/expert-search"
-    }));
+    let skills = index["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 16);
+    for name in ["expert-json", "expert-search", "expert-streams"] {
+        let uri = format!("redisctl://skills/{name}");
+        assert!(
+            skills
+                .iter()
+                .any(|s| s["name"] == name && s["uri"] == uri && s["source"] == "bundled")
+        );
+    }
     assert!(
         !index["available_tools"]
             .as_array()

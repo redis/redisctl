@@ -31,7 +31,7 @@ async fn bundled_resource_index_matches_prompts_and_readable_markdown() {
         serde_json::from_str(result.contents[0].text.as_ref().unwrap()).unwrap();
     assert_eq!(index["schema_version"], 1);
     let skills = index["skills"].as_array().unwrap();
-    assert_eq!(skills.len(), 14);
+    assert_eq!(skills.len(), 16);
     assert!(skills.iter().any(|s| s["name"] == "expert-search"));
     assert!(skills.iter().any(|s| s["name"] == "redisctl-tour"));
     assert!(
@@ -143,7 +143,7 @@ async fn tool_scoping_example_matches_server_discovery() {
 }
 
 #[tokio::test]
-async fn search_expertise_is_readable_without_search_tools_or_write_permissions() {
+async fn expertise_is_readable_without_database_tools_or_write_permissions() {
     let mut policy = PolicyConfig::default();
     policy.tier = SafetyTier::ReadOnly;
     let mut client = client(policy, &["app"]).await;
@@ -152,17 +152,24 @@ async fn search_expertise_is_readable_without_search_tools_or_write_permissions(
             .list_tools()
             .await
             .iter()
-            .all(|t| { !t["name"].as_str().unwrap().starts_with("redis_ft_") })
+            .all(|t| !t["name"].as_str().unwrap().starts_with("redis_"))
     );
-    let resource = client
-        .read_resource("redisctl://skills/expert-search")
-        .await;
-    let markdown = resource.contents[0].text.as_ref().unwrap();
-    assert!(markdown.contains("advice only"));
-    let prompt = client.get_prompt("expert-search", Default::default()).await;
-    let prompt = serde_json::to_string(&prompt).unwrap();
-    assert!(prompt.contains("never invoke unavailable"));
-    assert!(prompt.contains("do not run"));
+    for (name, marker) in [
+        ("expert-json", "demo:product:42"),
+        ("expert-search", "do not run"),
+        ("expert-streams", "demo:orders:events"),
+    ] {
+        let resource = client
+            .read_resource(&format!("redisctl://skills/{name}"))
+            .await;
+        let markdown = resource.contents[0].text.as_ref().unwrap();
+        assert!(markdown.contains("advice only"));
+        assert!(markdown.contains(marker));
+        let prompt = client.get_prompt(name, Default::default()).await;
+        let prompt = serde_json::to_string(&prompt).unwrap();
+        assert!(prompt.contains("never invoke unavailable"));
+        assert!(prompt.contains(marker));
+    }
 }
 
 #[tokio::test]
