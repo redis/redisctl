@@ -72,17 +72,29 @@ fn a_password_with_a_raw_at_sign_is_fully_masked_in_the_plan() {
 }
 
 #[test]
-fn a_replaced_env_url_with_a_raw_at_sign_is_fully_masked_in_the_note() {
+fn an_explicit_url_replaces_the_old_url_without_leaving_a_copy() {
     let sandbox = Sandbox::new();
-    sandbox.write_env("REDIS_URL=\"redis://u:x@x0ldS3cret@h:1\"\n");
+    sandbox.write_env("OTHER=keep\nREDIS_URL=\"redis://u:x@x0ldS3cret@old-host:1\"\n");
+    let url = format!("redis://127.0.0.1:{}", init_common::fake_redis());
     sandbox
-        .init(&["--dry-run", "--url", "redis://127.0.0.1:9"])
+        .init(&["--url", &url])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "REDIS_URL replaced (was redis://u:****@h:1)",
-        ))
-        .stdout(predicate::str::contains("0ldS3cret").not());
+        .stdout(predicate::str::contains("REDIS_URL replaced"))
+        .stdout(predicate::str::contains("0ldS3cret").not())
+        .stdout(predicate::str::contains("old-host").not())
+        .stderr(predicate::str::contains("0ldS3cret").not());
+    assert_eq!(
+        sandbox.read_env(),
+        format!("OTHER=keep\nREDIS_URL=\"{url}\"\n")
+    );
+    let mut dotenv_files: Vec<_> = std::fs::read_dir(sandbox.project.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".env"))
+        .collect();
+    dotenv_files.sort();
+    assert_eq!(dotenv_files, [".env", ".env.example"]);
 }
 
 #[test]

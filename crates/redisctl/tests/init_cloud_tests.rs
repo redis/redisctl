@@ -684,7 +684,6 @@ async fn empty_account_creates_a_free_subscription_and_database() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explicit_cloud_flag_replaces_an_existing_env_url() {
     // Explicit beats implicit: --cloud is consent to supersede what .env carries.
-    // The old value is named masked and the file ends up on the cloud database.
     let cfg = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = skills_fixture();
@@ -706,14 +705,15 @@ async fn an_explicit_cloud_flag_replaces_an_existing_env_url() {
     )
     .assert()
     .success()
-    .stdout(predicate::str::contains(
-        "REDIS_URL replaced (was redis://default:****@stale-host:1)",
-    ))
+    .stdout(predicate::str::contains("REDIS_URL replaced"))
+    .stdout(predicate::str::contains("stale-host").not())
     .stdout(predicate::str::contains("0ldpw").not())
+    .stderr(predicate::str::contains("0ldpw").not())
     .stdout(predicate::str::contains("✓ PING"));
     let env = std::fs::read_to_string(project.path().join(".env")).unwrap();
     assert!(env.contains(&endpoint), "{env}");
     assert!(!env.contains("stale-host"), "{env}");
+    assert!(!env.contains("0ldpw"), "{env}");
 }
 
 /// Mount 200 GETs, one route per entry.

@@ -258,7 +258,6 @@ async fn run_inner(
     );
 
     let pending = wizard::pending_questions(args, options.url_input.is_some());
-    let mut asked_agents = false;
     let mut wants_cloud = args.cloud;
     let interactive = wizard::applies(args, &pending);
     telemetry.props.interactive = interactive;
@@ -294,7 +293,6 @@ async fn run_inner(
         options.env_placeholder = answers.placeholder;
         if let Some(agents) = answers.agents {
             options.agents = Some(agents);
-            asked_agents = true;
         }
         if let Some(scope) = answers.skills {
             options.skills_global = matches!(scope, wizard::SkillsScope::Global);
@@ -412,8 +410,8 @@ async fn run_inner(
             "{}    {}{}   {}",
             bold("Agents"),
             names,
-            if args.agents.is_empty() && !asked_agents {
-                if engine::detect_agents(&cwd).is_empty() {
+            if options.agents.is_none() {
+                if plan.agents_defaulted_to_all {
                     dim(" (none detected, so all)")
                 } else {
                     dim(" (detected)")

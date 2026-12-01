@@ -2,9 +2,8 @@
 //! exact version they were checked with. Only the top-level package is pinned: uvx and
 //! npx still resolve its dependencies when a machine first runs it. (The local Redis
 //! container image is chosen in `docker.rs`, not here.) Dependabot and Renovate cannot
-//! see these strings: bump them with the release checklist in CONTRIBUTING.md. A pin
-//! reaches an existing project when init runs there again, because a differing entry is
-//! replaced.
+//! see these strings. Bump them with the release checklist in CONTRIBUTING.md.
+//! The native launcher picks up pinned MCP versions from the installed redisctl.
 
 /// The data-plane MCP server, run by uvx. The REDIS_PWD handoff in the MCP launcher
 /// was verified against this version.

@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::workflows::init::engine::InitError;
 use crate::workflows::init::engine::change::{Change, Status};
 use crate::workflows::init::engine::docker::docker_ok;
@@ -9,6 +11,8 @@ use crate::workflows::init::engine::env::{FileAction, read_for_planning};
 use crate::workflows::init::engine::launcher::LaunchTarget;
 use crate::workflows::init::engine::project::Agent;
 use crate::workflows::init::engine::util::has_bin;
+
+mod legacy;
 
 /// How the launcher runs the server: uvx when available, a Docker bridge otherwise.
 /// With neither, the config is still written for uvx and the caller shows a note.
@@ -26,7 +30,7 @@ fn server_entry(runner: &Runner) -> serde_json::Value {
     .entry()
 }
 
-/// One agent's registration, decided at plan time.
+/// A config write or a report about entries in an agent's config.
 #[derive(Debug)]
 pub(crate) enum McpAction {
     File(FileAction),
@@ -115,31 +119,30 @@ pub(crate) fn plan_mcp(
         ));
     }
     let mut actions = Vec::new();
-    let mut registered_agents = Vec::new();
+    let mut redis_agents = Vec::new();
+    let mut needs_launcher = false;
     // No servers means no config files at all - a products-only run without an MCP
     // product writes nothing here.
     if !servers.is_empty() {
         for agent in agents {
-            let action = match agent {
+            let registration = match agent {
                 Agent::Claude => upsert(cwd, ".mcp.json", "mcpServers", &servers, false)?,
                 Agent::Cursor => upsert(cwd, ".cursor/mcp.json", "mcpServers", &servers, false)?,
                 Agent::Vscode => upsert(cwd, ".vscode/mcp.json", "servers", &servers, true)?,
-                Agent::Codex => McpAction::Report(Change::new(
-                    "mcp (codex)",
-                    Status::Skipped,
-                    "codex MCP config is user-scoped (~/.codex/config.toml); the skills cover it",
-                )),
+                Agent::Codex => {
+                    actions.push(McpAction::Report(Change::new(
+                        "mcp (codex)",
+                        Status::Skipped,
+                        "codex MCP config is user-scoped (~/.codex/config.toml); the skills cover it",
+                    )));
+                    continue;
+                }
             };
-            if !matches!(
-                &action,
-                McpAction::Report(Change {
-                    status: Status::Kept | Status::Skipped,
-                    ..
-                })
-            ) {
-                registered_agents.push(*agent);
+            if registration.redis {
+                redis_agents.push(*agent);
             }
-            actions.push(action);
+            needs_launcher |= registration.redis || registration.context_retriever;
+            actions.extend(registration.actions);
         }
     }
     if let Some((_, false)) = inputs.cloud {
@@ -156,36 +159,81 @@ pub(crate) fn plan_mcp(
             "npx is required for the remote MCP bridge; ctxctl remains available",
         )));
     }
-    let has_registration = !registered_agents.is_empty();
     Ok(McpPlan {
         actions,
-        uvx_missing: uvx_missing && has_registration,
-        launcher_missing: has_registration
-            && (inputs.database || inputs.context_retriever == Some(true))
-            && !has_bin("redisctl"),
-        redis_agents: if inputs.database {
-            registered_agents
-        } else {
-            Vec::new()
-        },
+        uvx_missing: uvx_missing && !redis_agents.is_empty(),
+        launcher_missing: needs_launcher && !has_bin("redisctl"),
+        redis_agents,
     })
 }
 
-fn kept_invalid(rel: &str) -> McpAction {
-    McpAction::Report(Change::new(
+#[derive(Default)]
+struct Registration {
+    actions: Vec<McpAction>,
+    redis: bool,
+    context_retriever: bool,
+}
+
+fn kept_invalid(rel: &str) -> Registration {
+    let mut registration = Registration::default();
+    registration.actions.push(McpAction::Report(Change::new(
         rel,
         Status::Kept,
         "existing file is not valid JSON; left untouched",
-    ))
+    )));
+    registration
+}
+
+fn with_stdio(mut entry: Value, stdio: bool) -> Value {
+    if stdio {
+        entry["type"] = "stdio".into();
+    }
+    entry
+}
+
+fn is_generated(name: &str, entry: &Value, stdio: bool) -> bool {
+    let Some(fields) = entry.as_object() else {
+        return false;
+    };
+    if fields.len() != 2 + usize::from(stdio) || (stdio && entry["type"] != "stdio") {
+        return false;
+    }
+    match (name, entry["command"].as_str()) {
+        ("redisctl", Some("redisctl-mcp")) => {
+            // Init emitted either no flags or just an explicit profile selector.
+            entry["args"]
+                .as_array()
+                .is_some_and(|args| match args.as_slice() {
+                    [] => true,
+                    [flag, profile] => {
+                        flag == "--profile"
+                            && profile.as_str().is_some_and(|name| {
+                                !name.trim().is_empty() && !name.starts_with('-')
+                            })
+                    }
+                    _ => false,
+                })
+        }
+        ("redis", Some("redisctl")) => [LaunchTarget::RedisUvx, LaunchTarget::RedisDocker]
+            .iter()
+            .any(|target| *entry == with_stdio(target.entry(), stdio)),
+        ("context-retriever", Some("redisctl")) => {
+            *entry == with_stdio(LaunchTarget::ContextRetriever.entry(), stdio)
+        }
+        (_, Some("sh")) => legacy::entries(name)
+            .into_iter()
+            .any(|legacy| *entry == with_stdio(legacy, stdio)),
+        _ => false,
+    }
 }
 
 fn upsert(
     cwd: &Path,
     rel: &str,
     top_key: &str,
-    servers: &[(&str, serde_json::Value, String)],
+    servers: &[(&str, Value, String)],
     stdio: bool,
-) -> Result<McpAction, InitError> {
+) -> Result<Registration, InitError> {
     let existing = read_for_planning(cwd, rel)?;
     let mut cfg = match &existing {
         None => serde_json::json!({}),
@@ -201,26 +249,49 @@ fn upsert(
     let Some(map) = entries.as_object_mut() else {
         return Ok(kept_invalid(rel));
     };
+    let mut registration = Registration::default();
     let mut notes = Vec::new();
+    let mut kept = Vec::new();
     for (name, entry, fresh_note) in servers {
-        let mut server = entry.clone();
-        if stdio {
-            server["type"] = "stdio".into();
-        }
-        match map.get(*name) {
+        let server = with_stdio(entry.clone(), stdio);
+        match map.get_mut(*name) {
             Some(previous) if *previous == server => {}
-            Some(_) => {
+            Some(previous) if is_generated(name, previous, stdio) => {
                 notes.push(format!("replaced existing {name} server"));
-                map.insert((*name).to_string(), server);
+                previous["command"].clone_from(&server["command"]);
+                previous["args"].clone_from(&server["args"]);
+            }
+            Some(_) => {
+                kept.push(*name);
+                continue;
             }
             None => {
                 notes.push(fresh_note.clone());
                 map.insert((*name).to_string(), server);
             }
         }
+        registration.redis |= *name == "redis";
+        registration.context_retriever |= *name == "context-retriever";
+    }
+    if !kept.is_empty() {
+        let subject = if notes.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{rel} (existing servers)")
+        };
+        registration.actions.push(McpAction::Report(Change::new(
+            subject,
+            Status::Kept,
+            format!("custom MCP entries left untouched ({})", kept.join(", ")),
+        )));
     }
     if notes.is_empty() {
-        return Ok(McpAction::Report(Change::new(rel, Status::Unchanged, "")));
+        if kept.is_empty() {
+            registration
+                .actions
+                .push(McpAction::Report(Change::new(rel, Status::Unchanged, "")));
+        }
+        return Ok(registration);
     }
     let note = notes.join("; ");
     let status = if existing.is_some() {
@@ -235,12 +306,15 @@ fn upsert(
             message: e.to_string(),
         })?
     );
-    Ok(McpAction::File(FileAction::Write {
-        rel: rel.to_string(),
-        content,
-        status,
-        note,
-    }))
+    registration
+        .actions
+        .push(McpAction::File(FileAction::Write {
+            rel: rel.to_string(),
+            content,
+            status,
+            note,
+        }));
+    Ok(registration)
 }
 
 #[cfg(test)]
@@ -394,19 +468,142 @@ mod tests {
     }
 
     #[test]
-    fn a_different_existing_redis_server_is_replaced_without_its_arguments() {
+    fn custom_servers_at_managed_names_are_kept_without_disclosing_details() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".mcp.json"),
-            r#"{"mcpServers":{"redis":{"command":"redis-mcp","args":["--url","redis://default:s3cret@h:1"]}}}"#,
+        let file = dir.path().join(".mcp.json");
+        let original = r#"{"mcpServers":{
+            "redis":{"command":"uvx","args":["--from","redis-mcp-server==0.5.1","redis-mcp-server","--url","redis://u:fixture-password@h:1"]},
+            "redisctl":{"command":"redisctl-mcp","args":["--profile","custom-profile","--tools","custom-tools"]},
+            "context-retriever":{"command":"redisctl","args":["__mcp-launch","context-retriever"],"env":{"KEY":"fixture-key"}}
+        }}"#;
+        std::fs::write(&file, original).unwrap();
+        let cloud = cloud_facts(Some("qa"));
+        let plan = plan_mcp(
+            dir.path(),
+            &[Agent::Claude],
+            McpInputs {
+                database: true,
+                cloud: Some((&cloud, true)),
+                context_retriever: Some(true),
+            },
         )
         .unwrap();
-        let plan = plan_for(dir.path(), &[Agent::Claude]);
-        let change = plan.actions[0].preview();
-        assert_eq!(change.status, Status::Updated);
-        assert!(change.note.contains("replaced existing redis server"));
-        assert_eq!(change.note, "replaced existing redis server");
-        assert!(!change.note.contains("s3cret"));
+        assert!(plan.redis_agents.is_empty());
+        assert!(!plan.launcher_missing && !plan.uvx_missing);
+        for change in [
+            plan.actions[0].preview(),
+            apply_all(dir.path(), &plan).remove(0),
+        ] {
+            assert_eq!(change.status, Status::Kept);
+            assert_eq!(change.subject, ".mcp.json");
+            assert_eq!(
+                change.note,
+                "custom MCP entries left untouched (redis, redisctl, context-retriever)"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    }
+
+    #[test]
+    fn known_shell_forms_migrate_but_near_matches_are_kept() {
+        for (name, target) in [
+            ("redis", LaunchTarget::RedisUvx),
+            ("context-retriever", LaunchTarget::ContextRetriever),
+        ] {
+            for legacy in legacy::entries(name) {
+                for stdio in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let file = dir.path().join("mcp.json");
+                    let old = with_stdio(legacy.clone(), stdio);
+                    let mut custom = old.clone();
+                    custom["args"][1] =
+                        format!("{} --custom", old["args"][1].as_str().unwrap()).into();
+                    for (entry, expected) in
+                        [(old, Status::Updated), (custom.clone(), Status::Kept)]
+                    {
+                        let mut cfg = serde_json::json!({"servers": {}});
+                        cfg["servers"][name] = entry;
+                        std::fs::write(&file, cfg.to_string()).unwrap();
+                        let servers = [(name, target.entry(), String::new())];
+                        let registration =
+                            upsert(dir.path(), "mcp.json", "servers", &servers, stdio).unwrap();
+                        let change = registration.actions[0].perform(dir.path()).unwrap();
+                        assert_eq!(change.status, expected);
+                        let written: Value =
+                            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                        let expected_entry = if expected == Status::Updated {
+                            with_stdio(target.entry(), stdio)
+                        } else {
+                            custom.clone()
+                        };
+                        assert_eq!(written["servers"][name], expected_entry);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_updates_keep_custom_entries_and_migrate_generated_profile_and_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        let cfg = serde_json::json!({
+            "zeta": true,
+            "servers": {
+                "first": {"command":"foreign"},
+                "redis": {"type":"stdio", "args":["__mcp-launch", "redis-docker"], "command":"redisctl"},
+                "redisctl": {"command":"redisctl-mcp", "args":["--profile", "old"], "type":"stdio"},
+                "context-retriever": {
+                    "command":"redisctl", "args":["__mcp-launch", "context-retriever"],
+                    "type":"stdio", "cwd":"fixture-override"
+                },
+                "last": {"command":"foreign"}
+            },
+            "alpha": false
+        });
+        std::fs::write(&file, cfg.to_string()).unwrap();
+        let servers = [
+            ("redis", LaunchTarget::RedisUvx.entry(), String::new()),
+            (
+                "redisctl",
+                control_plane_entry(&cloud_facts(None)),
+                String::new(),
+            ),
+            (
+                "context-retriever",
+                LaunchTarget::ContextRetriever.entry(),
+                String::new(),
+            ),
+        ];
+        let run = || {
+            upsert(dir.path(), "mcp.json", "servers", &servers, true)
+                .unwrap()
+                .actions
+                .iter()
+                .map(|action| action.perform(dir.path()).unwrap().status)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(), [Status::Kept, Status::Updated]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut expected = cfg;
+        for (name, entry, _) in &servers[..2] {
+            expected["servers"][*name]["command"] = entry["command"].clone();
+            expected["servers"][*name]["args"] = entry["args"].clone();
+        }
+        assert_eq!(written.to_string(), expected.to_string());
+        assert_eq!(run(), [Status::Kept]);
+
+        // A missing managed entry can also be initialized alongside a kept one.
+        expected["servers"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("redis");
+        std::fs::write(&file, expected.to_string()).unwrap();
+        assert_eq!(run(), [Status::Kept, Status::Updated]);
+        expected["servers"]["redis"] = with_stdio(LaunchTarget::RedisUvx.entry(), true);
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(written.to_string(), expected.to_string());
     }
 
     #[test]

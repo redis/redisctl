@@ -40,14 +40,20 @@ redisctl init              # apply it
    Validation requires write access. Command refusals such as NOPERM, READONLY,
    OOM and Cluster redirects get their own remedies, rather than stale-URL advice.
 
-Re-running with the same choices preserves the existing setup. An explicit database
-choice replaces `REDIS_URL`; other env values are kept, including placeholders
-that need filling. A `redis` entry in an agent's MCP
-config that differs from the generated launcher is replaced (reported `updated`);
-other MCP servers in the file survive
-untouched. The generated skill describes the whole project: a run that adds a
-product keeps what the skill says about the database and about the products set
-up before.
+Choosing a database in the wizard or passing `--url` or `--cloud` replaces
+`REDIS_URL` in place and discards the previous value. Other env values are kept,
+including placeholders that need filling.
+
+On rerun, init updates only recognized init-generated `redis`, `redisctl` and
+`context-retriever` Model Context Protocol (MCP) entries. This includes the released
+shell launchers, native launchers, and the bare `redisctl-mcp` entry with an empty
+argument list or just `--profile <name>`. Customized entries are reported as
+`kept`. Unrelated servers stay in the config.
+
+Init regenerates the managed `redis-project-setup` skill on rerun. A run that
+adds a product keeps what the skill says about the database and previously
+configured products. Init adds missing entries to `.env.example` and `.gitignore`
+as needed.
 
 ## Options
 
@@ -57,7 +63,7 @@ up before.
 | `--cloud` | take the database from Redis Cloud: connect to an existing database by `--name`, pick one interactively, or create one on the free Essentials plan. An account that already has databases needs `--name` when nothing can prompt (piped or `--defaults`). Not signed in yet? On a terminal it opens the browser to sign in first |
 | `--cloud-subscription <id>` | create in this Essentials subscription instead of the free plan (requires `--cloud`) |
 | `--name <label>` | database name: with `--cloud` it is the reuse key and the name of a new database; a database outside Docker is named by it in the generated project skill |
-| `--agent <name>` | configure specific agents (`claude`, `cursor`, `vscode`, `codex`, `all`; repeatable or comma-separated). Default: on a terminal the wizard asks; otherwise the detected tools, or all four when none is detected |
+| `--agent <name>` | configure specific agents (`claude`, `cursor`, `vscode`, `codex`, `all`; repeatable or comma-separated). The wizard asks when it can prompt. Piped runs and `--defaults` first use project markers (`CLAUDE.md`, `.claude/`, `.mcp.json`, `.cursor/`, `.vscode/`), then machine detection if none are present, then all four if no agents are detected |
 | `--no-install-cli` | skip installing redis-cli when it is missing |
 | `--install-cli` | install a missing redis-cli without asking. On a terminal init asks before running the official installer from packages.redis.io; a run with nothing to ask (piped stdin, `CI` set, or `--defaults`) only prints the install command unless this flag is set |
 | `--skills-repo <dir>` | copy skills from a local redis/agent-skills checkout (offline-safe); a same-named skill dir that init did not copy and the skills CLI does not track is kept as it is |
@@ -88,15 +94,15 @@ User-supplied URLs and literal addresses do not use this gate.
 
 ## Credentials
 
-`.env` is the only file that ever holds the connection string. The MCP configs and
-the generated skill are credential-free and safe to commit: the MCP launcher reads
+`init` stores the connection string in `.env`. The MCP entries and skill it
+generates are credential-free. The MCP launcher reads
 `REDIS_URL` from `.env` when the agent starts the server (without executing the
 file) and hands the server the password through its environment, never on a command
 line other users can see. Percent-encode reserved characters in Redis userinfo
 and use `%40` for literal `@` characters in ambiguous URL suffixes. The Redis and
 Context Retriever entries require a version of `redisctl` with the native MCP
 launcher on each client's PATH on Windows, macOS and Linux. Re-run `redisctl init`
-to update older entries. Use a credential-free Context Retriever endpoint and put
+to migrate recognized older entries. Use a credential-free Context Retriever endpoint and put
 the scoped key in `CONTEXT_RETRIEVER_AGENT_KEY`. Passwords are masked in terminal
 output.
 A new `.env` is readable only by you, `.gitignore` covers it before it is
@@ -119,9 +125,8 @@ image by digest when uvx is missing, and mcp-remote for Context Retriever. init 
 runs a pinned skills CLI, and tells the redis-cli installer which version to fetch (a
 `REDIS_CLI_VERSION` you export wins). Only those packages are pinned: uvx and npx
 resolve their dependencies the first time a machine runs them, while the Docker image
-carries its own locked set. The versions are in the generated configs and can move with
-a redisctl release: after upgrading, run `redisctl init` again to refresh them (add
-`--complete` when Context Retriever is set up). The redis/agent-skills content itself
+carries its own locked set. The native launcher uses the versions pinned by the
+installed redisctl. The redis/agent-skills content itself
 comes from that repository's default branch.
 
 init fetches the redis-cli installer script over https only. The script's own
