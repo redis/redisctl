@@ -206,9 +206,12 @@ fn no_install_client_skips_node_packages_and_keeps_project_setup() {
         }
     }
     assert!(read(project.path(), ".env").contains(&url));
+    assert_eq!(
+        read(project.path(), ".claude/skills/redis-basics/SKILL.md"),
+        "# basics\n"
+    );
     for file in [
         ".mcp.json",
-        ".agents/skills/redis-basics/SKILL.md",
         ".claude/skills/redis-project-setup/SKILL.md",
         "redis-agent-memory.js",
         "redis-langcache.js",
