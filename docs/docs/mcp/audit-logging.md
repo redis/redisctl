@@ -98,7 +98,8 @@ Other toolsets omit the field.
 Legacy selection checks a per-call URL first, then an explicit profile, then
 the process-configured URL and the default profile path. Credential rejections
 produce `tool_denied` events. Malformed URLs produce `tool_error` events with
-a fixed diagnostic. Audit arguments replace both `url` and `profile` selectors
+a fixed diagnostic and a `resolution_failed` target, including during a
+`redis_command` dry run. Audit arguments replace both `url` and `profile` selectors
 with redaction markers. The pilot reports its startup-resolved target after
 the executor's policy check.
 
