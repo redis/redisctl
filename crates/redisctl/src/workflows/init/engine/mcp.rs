@@ -4,9 +4,9 @@ use std::path::Path;
 
 use crate::workflows::init::engine::InitError;
 use crate::workflows::init::engine::change::{Change, Status};
-use crate::workflows::init::engine::docker::docker_ok;
+use crate::workflows::init::engine::docker::daemon_available;
 use crate::workflows::init::engine::env::{FileAction, read_for_planning};
-use crate::workflows::init::engine::launcher::LaunchTarget;
+use crate::workflows::init::engine::launcher::{self, LaunchTarget};
 use crate::workflows::init::engine::project::Agent;
 use crate::workflows::init::engine::util::has_bin;
 
@@ -85,9 +85,9 @@ pub(crate) fn plan_mcp(
     let mut servers = Vec::new();
     let mut uvx_missing = false;
     if inputs.database {
-        let runner = if has_bin("uvx") {
+        let runner = if launcher::runner("uvx").is_ok() {
             Runner::Uvx
-        } else if docker_ok() {
+        } else if launcher::runner("docker").is_ok_and(daemon_available) {
             Runner::Docker
         } else {
             Runner::UvxMissing

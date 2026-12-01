@@ -13,7 +13,13 @@ use tokio::time::{Instant, interval, sleep_until, timeout_at};
 const CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(super) fn runner(name: &str) -> io::Result<Command> {
-    Ok(Command::new(name))
+    let path = which::which(name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{name} is missing on PATH"),
+        )
+    })?;
+    Ok(Command::new(std::path::absolute(path)?))
 }
 
 pub(super) fn password(bytes: Vec<u8>) -> Result<OsString, std::string::FromUtf8Error> {

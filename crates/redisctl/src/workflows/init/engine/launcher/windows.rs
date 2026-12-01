@@ -25,7 +25,8 @@ pub(super) fn runner(name: &str) -> io::Result<Command> {
     let path = which::which(name).map_err(|_| not_found())?;
     let extension = path.extension().and_then(OsStr::to_str).unwrap_or("");
     if extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("com") {
-        return Ok(Command::new(path));
+        // A relative PATH entry must not turn this back into a bare name lookup.
+        return Ok(Command::new(std::path::absolute(path)?));
     }
     if name == "npx" && extension.eq_ignore_ascii_case("cmd") {
         // npm's standard shim forwards %* through cmd.exe. Invoke its Node

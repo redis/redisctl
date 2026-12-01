@@ -10,7 +10,16 @@ fn main() {
     }
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("info") => return, // Docker availability probe.
+        Some("info") => {
+            assert_eq!(args, ["info", "--format", "{{.ServerVersion}}"]);
+            if let Some(log) = std::env::var_os("MCP_FIXTURE_DOCKER_PROBE") {
+                let docker = std::env::current_exe().unwrap().canonicalize().unwrap();
+                let invocation = format!("{}\n{}\n", docker.display(), args.join(" "));
+                std::fs::write(log, invocation).unwrap();
+            }
+            println!("fixture-docker-version");
+            return;
+        }
         Some("descendant") => {
             println!("descendant-ready");
             std::thread::sleep(Duration::from_secs(12));
