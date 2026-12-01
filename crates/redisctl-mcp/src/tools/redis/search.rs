@@ -1397,18 +1397,26 @@ impl VectorType {
     }
 
     fn decode(self, bytes: &[u8]) -> Result<Vec<f64>, McpError> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(self.width()) {
+        let width = self.width();
+        if bytes.is_empty() || !bytes.len().is_multiple_of(width) {
             return Err(McpError::tool(format!(
                 "field holds {} bytes, which is not a whole number of {} elements ({} bytes each). \
                  Check data_type or whether the field holds a vector.",
                 bytes.len(),
                 self.name(),
-                self.width()
+                width
             )));
         }
-        Ok(bytes
-            .chunks_exact(self.width())
-            .map(|chunk| match self {
+        let dimensions = bytes.len() / width;
+        if dimensions > MAX_VECTOR_DIMENSIONS {
+            return Err(McpError::tool(format!(
+                "field holds {dimensions} vector elements (maximum {MAX_VECTOR_DIMENSIONS})"
+            )));
+        }
+
+        let mut vector = Vec::with_capacity(dimensions);
+        for (index, chunk) in bytes.chunks_exact(width).enumerate() {
+            let value = match self {
                 Self::Float32 => {
                     let mut element = [0u8; 4];
                     element.copy_from_slice(chunk);
@@ -1419,8 +1427,16 @@ impl VectorType {
                     element.copy_from_slice(chunk);
                     f64::from_le_bytes(element)
                 }
-            })
-            .collect())
+            };
+            if !value.is_finite() {
+                return Err(McpError::tool(format!(
+                    "vector[{index}] = {value} is not a finite {} value",
+                    self.name()
+                )));
+            }
+            vector.push(value);
+        }
+        Ok(vector)
     }
 }
 
@@ -1548,7 +1564,8 @@ database_tool!(write, vector_set_hash, "redis_vector_set_hash",
 
 database_tool!(read_only, vector_get_hash, "redis_vector_get_hash",
     "Read a binary vector from a hash field and decode it as FLOAT32 (default) or FLOAT64 \
-     elements. Other hash tools show binary fields as unreadable text.",
+     elements. Accepts 1 to 16,384 finite elements. Other hash tools show binary fields as \
+     unreadable text.",
     {
         /// Hash key
         pub key: String,
@@ -1689,7 +1706,9 @@ database_tool!(read_only, ft_vector_search, "redis_ft_vector_search",
 
 #[cfg(test)]
 mod vector_tests {
-    use super::{VectorType, knn_query, require_query_identifier, search_documents};
+    use super::{
+        MAX_VECTOR_DIMENSIONS, VectorType, knn_query, require_query_identifier, search_documents,
+    };
     use redis::Value;
 
     fn bulk(s: &str) -> Value {
@@ -1761,9 +1780,48 @@ mod vector_tests {
     }
 
     #[test]
-    fn decode_rejects_partial_elements() {
-        assert!(VectorType::Float32.decode(&[0, 0, 128]).is_err());
-        assert!(VectorType::Float64.decode(&[0; 12]).is_err());
+    fn decode_enforces_dimensions_and_alignment() {
+        for data_type in [VectorType::Float32, VectorType::Float64] {
+            let width = data_type.width();
+            let bytes = vec![0; (MAX_VECTOR_DIMENSIONS + 1) * width];
+            assert!(data_type.decode(&[]).is_err());
+            assert!(data_type.decode(&bytes[..width + 1]).is_err());
+            assert_eq!(data_type.decode(&bytes[..width]).unwrap(), [0.0]);
+            assert_eq!(
+                data_type
+                    .decode(&bytes[..MAX_VECTOR_DIMENSIONS * width])
+                    .unwrap()
+                    .len(),
+                MAX_VECTOR_DIMENSIONS
+            );
+            assert!(data_type.decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_rejects_nonfinite_elements() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(VectorType::Float32.decode(&value.to_le_bytes()).is_err());
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(VectorType::Float64.decode(&value.to_le_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_accepts_finite_extrema() {
+        for value in [f32::MIN, f32::MAX] {
+            assert_eq!(
+                VectorType::Float32.decode(&value.to_le_bytes()).unwrap(),
+                [f64::from(value)]
+            );
+        }
+        for value in [f64::MIN, f64::MAX] {
+            assert_eq!(
+                VectorType::Float64.decode(&value.to_le_bytes()).unwrap(),
+                [value]
+            );
+        }
     }
 
     #[test]

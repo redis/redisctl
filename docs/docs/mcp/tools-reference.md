@@ -257,7 +257,7 @@ Data structure operations -- hashes, lists, sets, sorted sets, streams and strea
 | `redis_llen` | Get list length |
 | `redis_lindex` | Get list element by index |
 | `redis_lrem` | Remove list elements by value *(write)* |
-| `redis_ltrim` | Trim a list to an index range *(write)* |
+| `redis_ltrim` | Trim a list to an index range and confirm the command succeeded *(write)* |
 | `redis_smembers` | Get all set members |
 | `redis_scard` | Get set cardinality |
 | `redis_sismember` | Check set membership |
@@ -273,7 +273,7 @@ Data structure operations -- hashes, lists, sets, sorted sets, streams and strea
 | `redis_xrange` | Get stream entries by ID range |
 | `redis_xlen` | Get stream length |
 | `redis_xinfo_groups` | List a stream's consumer groups |
-| `redis_xpending` | Inspect a consumer group's pending entries |
+| `redis_xpending` | Summarize a consumer group's pending entries. Pass `count` for details, custom bounds, or filters. |
 | `redis_xgroup_create` | Create a consumer group *(write)* |
 | `redis_xreadgroup` | Read entries as a group consumer *(write)* |
 | `redis_xack` | Acknowledge processed entries *(write)* |
@@ -317,7 +317,7 @@ Full-text and vector search via RediSearch -- index management, aliases, diction
 | `redis_ft_search` | Execute full-text search |
 | `redis_ft_vector_search` | KNN vector search with an optional pre-filter |
 | `redis_vector_set_hash` | Store a FLOAT32/FLOAT64 vector in a hash field *(write)* |
-| `redis_vector_get_hash` | Read and decode a vector from a hash field |
+| `redis_vector_get_hash` | Decode a hash field containing 1 to 16,384 finite FLOAT32 or FLOAT64 elements |
 | `redis_ft_aggregate` | Execute aggregation pipeline |
 | `redis_ft_info` | Get index information |
 | `redis_ft_list` | List all search indexes |

@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ::redis::aio::MultiplexedConnection;
 use redisctl_mcp::tools::redis;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tower_mcp::{CallToolResult, Tool};
 
 const IMAGE: &str =
@@ -137,6 +139,66 @@ async fn err(tool: Tool, input: Value) -> String {
     body
 }
 
+#[tokio::test]
+async fn ltrim_sends_only_the_mutation_and_preserves_errors() {
+    let input = json!({"key": "fixture:list", "start": 0, "stop": -2});
+    for reply in [b"+OK\r\n".as_slice(), b"-ERR fixture mutation failed\r\n"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            for field in ["LIB-NAME", "LIB-VER"] {
+                // CLIENT SETINFO has an array header and four bulk strings.
+                let mut setup = String::new();
+                for _ in 0..9 {
+                    assert_ne!(reader.read_line(&mut setup).await.unwrap(), 0);
+                }
+                assert!(setup.starts_with("*4\r\n$6\r\nCLIENT\r\n$7\r\nSETINFO\r\n"));
+                assert!(setup.contains(field));
+                write.write_all(b"+OK\r\n").await.unwrap();
+            }
+
+            let expected = ::redis::cmd("LTRIM")
+                .arg("fixture:list")
+                .arg(0)
+                .arg(-2)
+                .get_packed_command();
+            let mut received = vec![0; expected.len()];
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            write.write_all(reply).await.unwrap();
+            assert!(reader.fill_buf().await.unwrap().is_empty(), "extra command");
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            redis::ltrim(support::database_state_write(url)).call(input.clone()),
+        )
+        .await
+        .expect("synthetic LTRIM must complete");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("fixture connection must close")
+            .expect("fixture assertions must pass");
+        if reply == b"+OK\r\n" {
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(
+                text(&result),
+                "OK - applied LTRIM to 'fixture:list' for range [0, -2]"
+            );
+        } else {
+            assert!(result.is_error, "{result:?}");
+            let body = text(&result);
+            assert!(
+                body.contains("LTRIM failed") && body.contains("fixture mutation failed"),
+                "{body}"
+            );
+        }
+    }
+}
+
 async fn delete_prefix(conn: &mut MultiplexedConnection, prefix: &str) {
     let keys: Vec<String> = ::redis::cmd("KEYS")
         .arg(format!("{prefix}*"))
@@ -194,7 +256,10 @@ async fn check_lists(url: &str, conn: &mut MultiplexedConnection, p: &str) {
         json!({"key": key, "start": 0, "stop": 1}),
     )
     .await;
-    assert!(out.contains("length now 2"), "{out}");
+    assert_eq!(
+        out,
+        format!("OK - applied LTRIM to '{key}' for range [0, 1]")
+    );
     let items: Vec<String> = ::redis::cmd("LRANGE")
         .arg(&key)
         .arg(0)
@@ -279,7 +344,10 @@ async fn check_streams(url: &str, conn: &mut MultiplexedConnection, p: &str) {
     assert!(out.contains("c1: 2 pending"), "{out}");
     let out = ok(
         redis::xpending(ro.clone()),
-        json!({"key": key, "group": "g", "count": 10, "consumer": "c1"}),
+        json!({
+            "key": key, "group": "g", "count": 10,
+            "start": "-", "end": "+", "consumer": "c1",
+        }),
     )
     .await;
     assert!(out.contains("pending entries (2)"), "{out}");
@@ -287,11 +355,36 @@ async fn check_streams(url: &str, conn: &mut MultiplexedConnection, p: &str) {
         out.contains("consumer=c1") && out.contains("deliveries=1"),
         "{out}"
     );
-    err(
-        redis::xpending(ro.clone()),
-        json!({"key": key, "group": "g", "consumer": "c1"}),
-    )
-    .await;
+    for (start, end, expected_id) in [
+        (format!("({}", ids[0]), ids[1].clone(), &ids[1]),
+        (ids[0].clone(), format!("({}", ids[1]), &ids[0]),
+    ] {
+        let out = ok(
+            redis::xpending(ro.clone()),
+            json!({
+                "key": key, "group": "g", "count": 10,
+                "start": start, "end": end, "consumer": "c1", "min_idle_ms": 0,
+            }),
+        )
+        .await;
+        assert!(out.contains("pending entries (1)"), "{out}");
+        assert!(
+            out.contains(&format!("{expected_id}  consumer=c1")),
+            "{out}"
+        );
+    }
+
+    for (field, value) in [
+        ("start", json!(ids[0])),
+        ("end", json!(ids[1])),
+        ("consumer", json!("c1")),
+        ("min_idle_ms", json!(0)),
+    ] {
+        let mut input = json!({"key": key, "group": "g"});
+        input[field] = value;
+        let out = err(redis::xpending(ro.clone()), input).await;
+        assert!(out.contains("require count"), "{field}: {out}");
+    }
 
     let out = ok(
         redis::xack(rw.clone()),

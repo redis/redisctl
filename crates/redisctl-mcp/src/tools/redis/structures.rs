@@ -1714,7 +1714,7 @@ database_tool!(write, lset, "redis_lset",
 database_tool!(write, ltrim, "redis_ltrim",
     "Trim a list to the inclusive range [start, stop] (LTRIM). Elements outside the range \
      are removed. Indexes are 0-based; negative counts from the tail. Use start=0, stop=N-1 \
-     to keep the first N elements (capped list).",
+     to keep the first N elements (capped list). Returns a confirmation.",
     {
         /// List key
         pub key: String,
@@ -1733,15 +1733,9 @@ database_tool!(write, ltrim, "redis_ltrim",
             .await
             .tool_context("LTRIM failed")?;
 
-        let length: i64 = redis::cmd("LLEN")
-            .arg(&input.key)
-            .query_async(&mut conn)
-            .await
-            .tool_context("LLEN after LTRIM failed")?;
-
         Ok(CallToolResult::text(format!(
-            "OK - trimmed '{}' to [{}, {}], length now {}",
-            input.key, input.start, input.stop, length
+            "OK - applied LTRIM to '{}' for range [{}, {}]",
+            input.key, input.start, input.stop
         )))
     }
 );
@@ -1818,7 +1812,8 @@ database_tool!(read_only, xpending, "redis_xpending",
     "Inspect a consumer group's pending entries list (XPENDING). Without count, returns \
      the summary: total pending, ID range and per-consumer counts. With count, returns up \
      to count entries in [start, end] with consumer, idle time (ms) and delivery count, \
-     optionally filtered by consumer and minimum idle time.",
+     optionally filtered by consumer and minimum idle time. Custom bounds and filters \
+     require count.",
     {
         /// Stream key
         pub key: String,
@@ -1841,9 +1836,13 @@ database_tool!(read_only, xpending, "redis_xpending",
         pub min_idle_ms: Option<u64>,
     } => |conn, input| {
         let Some(count) = input.count else {
-            if input.consumer.is_some() || input.min_idle_ms.is_some() {
+            if input.start != "-"
+                || input.end != "+"
+                || input.consumer.is_some()
+                || input.min_idle_ms.is_some()
+            {
                 return Err(tower_mcp::Error::tool(
-                    "consumer and min_idle_ms apply to the detailed form; pass count as well",
+                    "custom start or end, consumer, and min_idle_ms require count",
                 ));
             }
             let summary: redis::Value = redis::cmd("XPENDING")
