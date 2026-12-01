@@ -74,9 +74,13 @@ XREADGROUP with `>` delivers entries the group has never received. Unless
 the stream entry. Retained length, undelivered group lag and pending work
 measure different things. [XREADGROUP](https://redis.io/docs/latest/commands/xreadgroup/)
 
-The legacy backend's Streams inventory covers length, range, plain stream
-info, append and trim. The current fixed-target pilot exposes no Streams
-tools. Group reads, group or consumer details, pending inspection,
-acknowledgement and claims have no wrappers. For those questions, work from
-operator-provided metadata.
-`redis_xadd` and `redis_xtrim` change data. Keep diagnosis read-only.
+Start with the tools callable on the selected target. Use read-only
+equivalents of `XINFO GROUPS`, `XINFO CONSUMERS` and `XPENDING` when available
+and permitted. Use a small positive count when requesting pending-entry
+details. When a needed read is unavailable or denied, ask the operator for
+the relevant metadata and give advice based on what they provide. The
+fixed-target pilot in this version exposes no Streams tools.
+
+`XREADGROUP` changes delivery state and `XACK` changes pending state. Keep
+both out of read-only diagnosis, along with `XGROUP CREATE`, `XGROUP DESTROY`,
+writes, claims, trims and deletes.
