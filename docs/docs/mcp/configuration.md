@@ -8,6 +8,11 @@ The redisctl MCP server has three configuration axes:
 
 This page covers all three, with emphasis on `--tools` for controlling the tool surface.
 
+For a guided change, read `redisctl://skills/redisctl-tool-scoping` or select
+the `redisctl-tool-scoping` prompt. It walks through choosing a tool scope,
+reviewing policy and client configuration edits, and comparing tool counts
+after restart.
+
 ## CLI Reference
 
 | Flag | Short | Env Var | Default | Description |

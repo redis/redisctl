@@ -59,6 +59,10 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../skills/redisctl-setup/SKILL.md"),
     ),
     (
+        "redisctl-tool-scoping",
+        include_str!("../skills/redisctl-tool-scoping/SKILL.md"),
+    ),
+    (
         "redisctl-tour",
         include_str!("../skills/redisctl-tour/SKILL.md"),
     ),
