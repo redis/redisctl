@@ -455,9 +455,7 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
     }
     let secrets: Vec<(&str, &str)> = database
         .iter()
-        .map(|database| database.url())
-        .filter(|url| env::redis_url_has_password(url))
-        .map(|url| ("REDIS_URL", url))
+        .map(|database| ("REDIS_URL", database.url()))
         .chain(
             products
                 .iter()

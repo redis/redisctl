@@ -445,21 +445,19 @@ pub(crate) fn check_secret_write(
         return Ok(None);
     };
     let current = read_if(dir, ".env");
-    let adds_secret = secrets.iter().any(|&(key, secret)| {
-        let previous = current.as_deref().and_then(|text| value_in(text, key));
-        value_in(planned, key).as_deref() == Some(secret) && previous.as_deref() != Some(secret)
-    });
-    if !adds_secret {
-        return Ok(None);
-    }
-    if sh_in(dir, "git", &["ls-files", "--error-unmatch", ".env"]).status == 0 {
+    let previous = current.as_deref().unwrap_or_default();
+    let adds_secret = adds_credential_assignment(previous, planned, secrets);
+    if (adds_secret || contains_new_legacy_secret(previous, planned, secrets))
+        && sh_in(dir, "git", &["ls-files", "--error-unmatch", ".env"]).status == 0
+    {
         return Err(InitError::WriteFailed {
             rel: ".env".to_string(),
             message: ".env is tracked by git, so the secret would be committed. Untrack it first: git rm --cached .env".to_string(),
         });
     }
     #[cfg(unix)]
-    if current.is_some()
+    if adds_secret
+        && current.is_some()
         && let Ok(metadata) = std::fs::metadata(dir.join(".env"))
     {
         use std::os::unix::fs::PermissionsExt;
@@ -474,9 +472,28 @@ pub(crate) fn check_secret_write(
     Ok(None)
 }
 
+fn adds_credential_assignment(current: &str, planned: &str, secrets: &[(&str, &str)]) -> bool {
+    // Planning rejects duplicate managed keys before comparing their values.
+    secrets.iter().any(|&(key, secret)| {
+        (key != "REDIS_URL" || redis_url_has_password(secret))
+            && value_in(planned, key).as_deref() == Some(secret)
+            && value_in(current, key).as_deref() != Some(secret)
+    })
+}
+
+/// Preserve the tracked-file guard's conservative scan of the whole file,
+/// including malformed URL inputs and text outside the expected assignment.
+fn contains_new_legacy_secret(current: &str, planned: &str, secrets: &[(&str, &str)]) -> bool {
+    secrets.iter().any(|&(key, secret)| {
+        (key != "REDIS_URL" || mask_url(secret) != secret)
+            && planned.contains(secret)
+            && !current.contains(secret)
+    })
+}
+
 /// Redis URLs carry their password in the authority, before the last `@`.
 /// This also recognizes the credential slot in the Cloud preflight URL.
-pub(crate) fn redis_url_has_password(url: &str) -> bool {
+fn redis_url_has_password(url: &str) -> bool {
     url.split_once("://")
         .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
         .and_then(|authority| authority.rsplit_once('@'))
@@ -499,6 +516,34 @@ mod tests {
             ("redis://localhost:6379/?label=a:b@c", false),
         ] {
             assert_eq!(redis_url_has_password(url), expected);
+        }
+    }
+
+    #[test]
+    fn tracked_env_fallback_recognizes_legacy_credential_text() {
+        for url in [
+            "redis://alice:test/slash@localhost:6379",
+            "redis://alice:test?query@localhost:6379",
+            "redis://alice:test#fragment@localhost:6379",
+        ] {
+            let secrets = [("REDIS_URL", url)];
+            let planned = format!("REDIS_URL=redis://localhost:6379\nexport REDIS_URL='{url}'\n");
+            assert!(contains_new_legacy_secret("", &planned, &secrets));
+            assert!(!contains_new_legacy_secret(&planned, &planned, &secrets));
+        }
+    }
+
+    #[test]
+    fn credential_assignment_detection_compares_unquoted_values() {
+        let url = "redis://alice:****@localhost:6379";
+        let product_key = "test$key";
+        let secrets = [("REDIS_URL", url), ("LANGCACHE_API_KEY", product_key)];
+        let planned = format!("REDIS_URL=\"{url}\"\nLANGCACHE_API_KEY='{product_key}'\n");
+        let quoted =
+            format!("export REDIS_URL = '{url}' # kept\nLANGCACHE_API_KEY=\"{product_key}\"\n");
+        for secret in secrets {
+            assert!(adds_credential_assignment("", &planned, &[secret]));
+            assert!(!adds_credential_assignment(&quoted, &planned, &[secret]));
         }
     }
 
