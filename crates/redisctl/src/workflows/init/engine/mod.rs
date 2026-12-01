@@ -216,6 +216,7 @@ pub struct Plan {
     skill_products: Vec<WiredProduct>,
     iris: bool,
     file_actions: Vec<env::FileAction>,
+    env_permissions_warning: Option<String>,
     client: Option<install::InstallAction>,
     sdks: Vec<install::InstallAction>,
     cli: Option<install::InstallAction>,
@@ -270,6 +271,10 @@ impl Plan {
     /// Action-required epilogue, and telemetry.
     pub fn products(&self) -> &[WiredProduct] {
         &self.products
+    }
+
+    pub fn env_permissions_warning(&self) -> Option<&str> {
+        self.env_permissions_warning.as_deref()
     }
 
     /// Neither uvx nor Docker can run the MCP server; the configs are still written
@@ -448,18 +453,20 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
         example_base = next;
         file_actions.push(action);
     }
-    let secrets: Vec<&str> = database
+    let secrets: Vec<(&str, &str)> = database
         .iter()
         .map(|database| database.url())
-        .filter(|url| util::mask_url(url) != *url)
+        .filter(|url| env::redis_url_has_password(url))
+        .map(|url| ("REDIS_URL", url))
         .chain(
             products
                 .iter()
                 .filter(|product| product.ready)
-                .map(|product| product.key.as_str()),
+                .map(|product| (product.env_key(), product.key.as_str())),
         )
         .collect();
-    env::refuse_secret_in_tracked_env(&options.cwd, env_base.as_deref(), &secrets)?;
+    let env_permissions_warning =
+        env::check_secret_write(&options.cwd, env_base.as_deref(), &secrets)?;
 
     let client = database
         .is_some()
@@ -515,6 +522,7 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
         products,
         iris: options.iris,
         file_actions,
+        env_permissions_warning,
         client,
         sdks,
         cli,

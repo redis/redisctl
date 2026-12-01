@@ -434,33 +434,73 @@ pub(crate) fn plan_gitignore_env(dir: &Path) -> Result<FileAction, InitError> {
     })
 }
 
-/// Refuse to add a secret to a `.env` that git tracks: the next commit would
-/// publish it. `planned` is the `.env` content this run would leave behind.
-pub(crate) fn refuse_secret_in_tracked_env(
+/// Check whether the final `.env` adds a credential. Refuse tracked files and
+/// warn about existing files readable by group or others on Unix.
+pub(crate) fn check_secret_write(
     dir: &Path,
     planned: Option<&str>,
-    secrets: &[&str],
-) -> Result<(), InitError> {
-    let Some(planned) = planned else {
-        return Ok(());
+    secrets: &[(&str, &str)],
+) -> Result<Option<String>, InitError> {
+    let Some(planned) = planned.filter(|_| !secrets.is_empty()) else {
+        return Ok(None);
     };
-    let current = read_if(dir, ".env").unwrap_or_default();
-    let adds_secret = secrets
-        .iter()
-        .any(|secret| planned.contains(secret) && !current.contains(secret));
-    if adds_secret && sh_in(dir, "git", &["ls-files", "--error-unmatch", ".env"]).status == 0 {
+    let current = read_if(dir, ".env");
+    let adds_secret = secrets.iter().any(|&(key, secret)| {
+        let previous = current.as_deref().and_then(|text| value_in(text, key));
+        value_in(planned, key).as_deref() == Some(secret) && previous.as_deref() != Some(secret)
+    });
+    if !adds_secret {
+        return Ok(None);
+    }
+    if sh_in(dir, "git", &["ls-files", "--error-unmatch", ".env"]).status == 0 {
         return Err(InitError::WriteFailed {
             rel: ".env".to_string(),
             message: ".env is tracked by git, so the secret would be committed. Untrack it first: git rm --cached .env".to_string(),
         });
     }
-    Ok(())
+    #[cfg(unix)]
+    if current.is_some()
+        && let Ok(metadata) = std::fs::metadata(dir.join(".env"))
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o044 != 0 {
+            return Ok(Some(format!(
+                ".env is group- or world-readable (mode {mode:04o}). Run `chmod 600 .env` to restrict access before adding credentials."
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Redis URLs carry their password in the authority, before the last `@`.
+/// This also recognizes the credential slot in the Cloud preflight URL.
+pub(crate) fn redis_url_has_password(url: &str) -> bool {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit_once('@'))
+        .and_then(|(userinfo, _)| userinfo.split_once(':'))
+        .is_some_and(|(_, password)| !password.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn redis_password_detection_checks_the_url_authority() {
+        for (url, expected) in [
+            ("redis://alice:****@localhost:6379", true),
+            ("rediss://alice:p@ssword@localhost:6379", true),
+            ("redis://alice:@localhost:6379", false),
+            ("redis://alice@localhost:6379", false),
+            ("redis://localhost:6379/?label=a:b@c", false),
+        ] {
+            assert_eq!(redis_url_has_password(url), expected);
+        }
+    }
 
     #[test]
     fn planning_names_the_blocked_parent_without_writing() {
