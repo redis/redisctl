@@ -121,6 +121,8 @@ pub struct Options {
     pub api_key: Option<String>,
     /// Skip writing the per-product example module.
     pub no_example: bool,
+    /// Skip package-manager commands and dependency appends for clients and SDKs.
+    pub no_install_client: bool,
     /// `None` detects installed tools; detecting none still configures all agents.
     pub agents: Option<Vec<Agent>>,
     /// Whether a missing redis-cli is installed, asked about, or only suggested.
@@ -153,6 +155,7 @@ impl std::fmt::Debug for Options {
             .field("complete", &self.complete)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("no_example", &self.no_example)
+            .field("no_install_client", &self.no_install_client)
             .field("agents", &self.agents)
             .field("cli_install", &self.cli_install)
             .field("skills_repo", &self.skills_repo)
@@ -463,10 +466,17 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
 
     let client = database
         .is_some()
-        .then(|| install::plan_client_install(&options.cwd, &project));
+        .then(|| install::plan_client_install(&options.cwd, &project, options.no_install_client));
     let sdks = products
         .iter()
-        .map(|product| install::plan_product_install(&options.cwd, &project, product))
+        .map(|product| {
+            install::plan_product_install(
+                &options.cwd,
+                &project,
+                product,
+                options.no_install_client,
+            )
+        })
         .collect();
     let cli = database
         .is_some()
@@ -688,6 +698,7 @@ mod tests {
             complete: false,
             api_key: None,
             no_example: false,
+            no_install_client: false,
             agents: Some(vec![Agent::Claude]),
             cli_install: CliInstall::Never,
             skills_repo: None,
@@ -716,6 +727,7 @@ mod tests {
             complete: false,
             api_key: None,
             no_example: false,
+            no_install_client: false,
             agents: Some(vec![Agent::Codex]),
             cli_install: CliInstall::Never,
             skills_repo: None,
@@ -755,6 +767,7 @@ mod tests {
             complete: false,
             api_key: None,
             no_example: false,
+            no_install_client: false,
             agents: Some(vec![Agent::Codex]),
             cli_install: CliInstall::Never,
             skills_repo: Some(repo.path().to_path_buf()),

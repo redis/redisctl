@@ -58,6 +58,7 @@ up before.
 | `--cloud-subscription <id>` | create in this Essentials subscription instead of the free plan (requires `--cloud`) |
 | `--name <label>` | database name: with `--cloud` it is the reuse key and the name of a new database; a database outside Docker is named by it in the generated project skill |
 | `--agent <name>` | configure specific agents (`claude`, `cursor`, `vscode`, `codex`, `all`; repeatable or comma-separated). Default: on a terminal the wizard asks; otherwise the detected tools, or all four when none is detected |
+| `--no-install-client` | skip installing the Redis database client and product SDK packages, including additions to `requirements.txt` |
 | `--no-install-cli` | skip installing redis-cli when it is missing |
 | `--install-cli` | install a missing redis-cli without asking. On a terminal init asks before running the official installer from packages.redis.io; a run with nothing to ask (piped stdin, `CI` set, or `--defaults`) only prints the install command unless this flag is set |
 | `--skills-repo <dir>` | copy skills from a local redis/agent-skills checkout (offline-safe); a same-named skill dir that init did not copy and the skills CLI does not track is kept as it is |
@@ -73,6 +74,10 @@ up before.
 | `--complete` | validate a product setup already present in `.env` (after filling the placeholders) |
 | `--no-example` | skip the per-product example module |
 | `--iris` | discovery-only: teach the agent to recommend the smallest Iris setup; adds no runtime |
+
+With `--no-install-client`, dry runs and applied runs report skipped package
+changes and give manual installation steps where available. The redis-cli and
+skills options still apply, and init continues to wire and validate the project.
 
 ## Cloud endpoint DNS
 

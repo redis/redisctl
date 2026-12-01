@@ -7,7 +7,7 @@
 mod init_common;
 
 use assert_cmd::Command;
-use init_common::skills_fixture;
+use init_common::{fake_redis, skills_fixture};
 use predicates::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
@@ -146,6 +146,121 @@ fn python_product_dependencies_accumulate() {
             read(project.path(), "requirements.txt"),
             "requests\nlangcache\nredis-context-retriever\n"
         );
+    }
+}
+
+#[test]
+fn no_install_client_skips_node_packages_and_keeps_project_setup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let repo = skills_fixture();
+    let (shim, path_env) = npm_shim();
+    let npm = shim.path().join("npm");
+    let log = project.path().join("npm.log");
+    std::fs::write(&npm, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> npm.log\n").unwrap();
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = r#"{"name":"init-test","version":"1.0.0"}"#;
+    let lockfile = r#"{"name":"init-test","version":"1.0.0","lockfileVersion":3}"#;
+    for (file, content) in [("package.json", manifest), ("package-lock.json", lockfile)] {
+        std::fs::write(project.path().join(file), content).unwrap();
+    }
+    let url = format!("redis://127.0.0.1:{}", fake_redis());
+    let args = [
+        "--url",
+        &url,
+        "--agent-memory",
+        "https://memory.example",
+        "--store",
+        "store-123",
+        "--langcache",
+        "https://cache.example",
+        "--cache",
+        "cache-123",
+    ];
+
+    for dry in [true, false] {
+        let mut cmd = run_init(project.path(), &repo, &path_env, &args);
+        cmd.arg("--no-install-client");
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let mut result = cmd.assert().success();
+        for (label, package) in [
+            ("client package", "redis"),
+            ("Agent Memory SDK", "@redis-iris/agent-memory"),
+            ("LangCache SDK", "@redis-ai/langcache"),
+        ] {
+            result = result.stdout(predicate::str::contains(format!(
+                "skipped   {label}  --no-install-client is set. To install manually, run `npm install {package}`"
+            )));
+        }
+        assert!(!log.exists());
+        assert_eq!(read(project.path(), "package.json"), manifest);
+        assert_eq!(read(project.path(), "package-lock.json"), lockfile);
+        assert_eq!(project.path().join(".env").exists(), !dry);
+        if !dry {
+            result.stdout(predicate::str::contains(
+                "redisctl init --complete --no-install-client",
+            ));
+        }
+    }
+    assert!(read(project.path(), ".env").contains(&url));
+    for file in [
+        ".mcp.json",
+        ".agents/skills/redis-basics/SKILL.md",
+        ".claude/skills/redis-project-setup/SKILL.md",
+        "redis-agent-memory.js",
+        "redis-langcache.js",
+    ] {
+        assert!(project.path().join(file).is_file(), "{file}");
+    }
+
+    run_init(project.path(), &repo, &path_env, &args)
+        .assert()
+        .success();
+    let commands = std::fs::read_to_string(log).unwrap();
+    for command in [
+        "install redis",
+        "install @redis-iris/agent-memory",
+        "install @redis-ai/langcache",
+    ] {
+        assert!(commands.lines().any(|line| line == command), "{commands}");
+    }
+}
+
+#[test]
+fn no_install_client_skips_requirements_appends() {
+    let project = tempfile::tempdir().unwrap();
+    let repo = skills_fixture();
+    let (_shim, path_env) = npm_shim();
+    let requirements = "requests\n";
+    std::fs::write(project.path().join("requirements.txt"), requirements).unwrap();
+    let url = format!("redis://127.0.0.1:{}", fake_redis());
+    let args = [
+        "--no-install-client",
+        "--url",
+        &url,
+        "--langcache",
+        "https://cache.example",
+        "--cache",
+        "cache-123",
+        "--context-retriever",
+        "https://mcp.example",
+    ];
+
+    for dry in [true, false] {
+        let mut cmd = run_init(project.path(), &repo, &path_env, &args);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let mut result = cmd.assert().success();
+        for package in ["redis", "langcache", "redis-context-retriever"] {
+            result = result.stdout(predicate::str::contains(format!(
+                "skipped   requirements.txt  --no-install-client is set. Add `{package}` manually, then run `pip install -r requirements.txt`"
+            )));
+        }
+        assert_eq!(read(project.path(), "requirements.txt"), requirements);
     }
 }
 
