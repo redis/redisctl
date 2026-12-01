@@ -150,7 +150,14 @@ fn placeholder_change() -> Change {
 }
 
 pub fn docker_ok() -> bool {
-    sh("docker", &["info", "--format", "{{.ServerVersion}}"]).status == 0
+    daemon_available(std::process::Command::new("docker"))
+}
+
+pub(super) fn daemon_available(mut command: std::process::Command) -> bool {
+    command
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 struct ContainerInfo {

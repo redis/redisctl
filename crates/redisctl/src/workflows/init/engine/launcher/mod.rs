@@ -28,6 +28,12 @@ const CONTEXT_ENDPOINT_ERROR: &str =
 const REDIS_USERINFO_ERROR: &str = "ambiguous REDIS_URL authority. Percent-encode reserved characters in the username and password, and encode literal @ characters in the URL suffix as %40";
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Resolve a runner from PATH before spawning it. Init's probes use the same
+/// lookup as the generated launcher.
+pub(super) fn runner(name: &str) -> std::io::Result<Command> {
+    platform::runner(name)
+}
+
 #[derive(Clone, ValueEnum)]
 pub(super) enum LaunchTarget {
     RedisUvx,
@@ -44,7 +50,7 @@ impl LaunchTarget {
     }
 
     fn command(&self, dotenv: &str) -> Result<Command> {
-        let (runner, args): (&str, &[&str]) = match self {
+        let (program, args): (&str, &[&str]) = match self {
             Self::RedisUvx => (
                 "uvx",
                 &["--from", pins::REDIS_MCP_SERVER, "redis-mcp-server"],
@@ -69,7 +75,7 @@ impl LaunchTarget {
                 let endpoint = launch_setting(dotenv, CONTEXT_URL)?;
                 validate_context_endpoint(&endpoint)?;
                 let key = launch_setting(dotenv, CONTEXT_KEY)?;
-                let mut command = platform::runner("npx")?;
+                let mut command = runner("npx")?;
                 command
                     .args([
                         "-y",
@@ -84,8 +90,8 @@ impl LaunchTarget {
                 return Ok(command);
             }
         };
-        let (url, password) = redis_url(&launch_setting(dotenv, REDIS_URL)?, runner == "docker")?;
-        let mut command = platform::runner(runner)?;
+        let (url, password) = redis_url(&launch_setting(dotenv, REDIS_URL)?, program == "docker")?;
+        let mut command = runner(program)?;
         command
             .args(args)
             .args(["--url", &url])

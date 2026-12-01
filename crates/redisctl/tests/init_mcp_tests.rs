@@ -82,6 +82,7 @@ impl Project {
             .env_remove("REDIS_PWD")
             .env_remove(CONTEXT_URL)
             .env_remove(CONTEXT_KEY)
+            .env_remove("MCP_FIXTURE_DOCKER_PROBE")
             .env_remove("MCP_FIXTURE_STARTED")
             .env_remove("MCP_FIXTURE_MODE");
         cmd
@@ -240,12 +241,58 @@ fn generated_configs_update_and_execute_without_shell_tools() {
 fn docker_rewrites_only_the_local_host_and_passes_password_by_name() {
     let project = Project::new("docker");
     let runner_only = std::env::split_paths(&project.path).next().unwrap();
+    assert!(
+        which::which_in("uvx", Some(&runner_only), project.root.path()).is_err(),
+        "uvx unexpectedly resolves on fixture PATH {runner_only:?}"
+    );
+    let docker = which::which_in("docker", Some(&runner_only), project.root.path())
+        .expect("Docker fixture must resolve on the isolated PATH")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        docker,
+        runner_only
+            .join(format!("docker{}", std::env::consts::EXE_SUFFIX))
+            .canonicalize()
+            .unwrap()
+    );
+    let probe_args = ["info", "--format", "{{.ServerVersion}}"];
+    let probe = project
+        .command(&docker)
+        .env("PATH", &runner_only)
+        .args(probe_args)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim(),
+        "fixture-docker-version",
+        "{probe:?}"
+    );
+
+    // Only init receives the probe log path, so the direct probe cannot satisfy
+    // the assertion that the fixture handled docker info during init.
+    let probe_log = project.file("docker-probe.log");
     let init = project
         .init_command(&["--agent", "codex"])
-        .env("PATH", runner_only)
+        .env("PATH", &runner_only)
+        .env("MCP_FIXTURE_DOCKER_PROBE", &probe_log)
         .output()
         .unwrap();
     assert!(init.status.success(), "{init:?}");
+    let config = project.config(".mcp.json");
+    let redis = &config["mcpServers"]["redis"];
+    let init_probe = std::fs::read_to_string(&probe_log);
+    assert_eq!(
+        redis["args"],
+        json!(["__mcp-launch", "redis-docker"]),
+        "unexpected planned runner with isolated PATH {runner_only:?}, init probe {init_probe:?}, init {init:?}"
+    );
+    assert_eq!(
+        init_probe.unwrap_or_else(|error| panic!("init did not run the Docker fixture: {error}")),
+        format!("{}\n{}\n", docker.display(), probe_args.join(" ")),
+        "{init:?}"
+    );
     let stdout = String::from_utf8_lossy(&init.stdout);
     assert!(
         stdout.contains("Redis MCP is configured for Claude Code, Cursor, VS Code."),
@@ -260,7 +307,6 @@ fn docker_rewrites_only_the_local_host_and_passes_password_by_name() {
         stdout.contains("codex MCP config is user-scoped"),
         "{init:?}"
     );
-    let config = project.config(".mcp.json");
     for (url, expected, password) in [
         (
             "redis://default:s3cret@localhost:6379/2",
@@ -290,7 +336,7 @@ fn docker_rewrites_only_the_local_host_and_passes_password_by_name() {
         ),
     ] {
         project.env(&format!("REDIS_URL='{url}'\n"));
-        let mut cmd = project.launch(&config["mcpServers"]["redis"]);
+        let mut cmd = project.launch(redis);
         cmd.env("REDIS_PWD", "stale");
         let (args, env) = fixture_output(cmd);
         assert_eq!(
