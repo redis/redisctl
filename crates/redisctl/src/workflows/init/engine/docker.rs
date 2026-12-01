@@ -566,7 +566,11 @@ impl ValidationError {
     pub fn remedy(&self) -> &'static str {
         match self {
             Self::Connection(message) if crate::workflows::init::dns::is_dns_error(message) => {
-                "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  macOS caches failed lookups; clear with: sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+                if cfg!(windows) {
+                    "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  Windows caches failed lookups; clear with: ipconfig /flushdns"
+                } else {
+                    "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  macOS caches failed lookups; clear with: sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+                }
             }
             Self::Connection(_) => {
                 "If this URL is stale, remove REDIS_URL from .env and re-run, or pass --url."

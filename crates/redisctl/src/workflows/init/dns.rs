@@ -44,12 +44,16 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// Whether a validation failure is a name-resolution failure (as opposed to a
-/// refused/timed-out connection): Rust's lookup errors carry this prefix on every
-/// platform.
+/// refused/timed-out connection). Windows localizes its lookup errors, so there
+/// only the WSA host-lookup codes are stable.
 pub(crate) fn is_dns_error(error: &str) -> bool {
     error.contains("failed to lookup address")
         || error.contains("nodename nor servname")
         || error.contains("Name or service not known")
+        || error.contains("No address found for host")
+        || ["11001", "11002", "11004"]
+            .iter()
+            .any(|code| error.contains(&format!("(os error {code})")))
 }
 
 /// A resolver pointed straight at one of the zone's authoritative servers, with
@@ -413,6 +417,14 @@ mod tests {
         assert!(is_dns_error(
             "failed to lookup address information: Name or service not known"
         ));
+        assert!(is_dns_error("No address found for host"));
+        assert!(is_dns_error("No such host is known. (os error 11001)"));
+        assert!(is_dns_error(
+            "The requested name is valid, but no data of the requested type was found. (os error 11004)"
+        ));
         assert!(!is_dns_error("Connection refused (os error 61)"));
+        assert!(!is_dns_error(
+            "No connection could be made because the target machine actively refused it. (os error 10061)"
+        ));
     }
 }
