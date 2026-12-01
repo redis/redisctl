@@ -14,6 +14,7 @@ use redisctl_core::{Config, DeploymentType};
 use tokio::sync::OnceCell;
 use tower_mcp::McpRouter;
 
+use crate::audit::{DatabaseTarget, record_database_target};
 use crate::policy::{Policy, ToolSafety};
 use crate::state::CredentialSource;
 
@@ -37,6 +38,7 @@ impl Default for Options {
 pub(crate) struct Target {
     url: String,
     cluster: bool,
+    profile_name: Option<String>,
 }
 
 pub(crate) fn tool_names() -> Vec<&'static str> {
@@ -72,15 +74,15 @@ fn resolve_from_config(
         if !seen.insert(name) {
             continue;
         }
-        let profile = config
-            .and_then(|config| config.profiles.get(name))
+        let (configured_name, profile) = config
+            .and_then(|config| config.profiles.get_key_value(name))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "A selected profile does not exist; inspect profile configuration locally"
                 )
             })?;
         if profile.deployment_type == DeploymentType::Database {
-            candidates.push(profile);
+            candidates.push((configured_name, profile));
         }
     }
     if candidates.len() > 1 {
@@ -91,9 +93,9 @@ fn resolve_from_config(
             "Conflicting database target sources: remove either the direct URL (including REDIS_URL) or the selected database profile"
         );
     }
-    let url = if let Some(url) = url {
-        url.to_string()
-    } else if let Some(profile) = candidates.first() {
+    let (url, profile_name) = if let Some(url) = url {
+        (url.to_string(), None)
+    } else if let Some(&(name, profile)) = candidates.first() {
         let (host, port, password, tls, username, database) = profile
             .resolve_database_credentials()
             .map_err(|_| anyhow::anyhow!("Cannot resolve database profile credentials; inspect the credential source locally"))?
@@ -113,7 +115,10 @@ fn resolve_from_config(
         } else {
             host
         };
-        format!("{scheme}://{auth}{host}:{port}/{database}")
+        (
+            format!("{scheme}://{auth}{host}:{port}/{database}"),
+            Some(name.clone()),
+        )
     } else {
         bail!(
             "Missing database target: provide a direct URL or explicitly select one database profile"
@@ -127,7 +132,11 @@ fn resolve_from_config(
     redis_mcp::validate_redis_target_url(&url, deployment).map_err(|_| {
         anyhow::anyhow!("Invalid database target; inspect its URL or profile locally")
     })?;
-    Ok(Target { url, cluster })
+    Ok(Target {
+        url,
+        cluster,
+        profile_name,
+    })
 }
 
 enum Connected {
@@ -160,11 +169,16 @@ impl RedisExecutor for LazyExecutor {
                 .policy
                 .is_named_tool_allowed(name, ToolSafety::ReadOnly)
         {
+            record_database_target(DatabaseTarget::Unresolved);
             return Err(RedisError::new(
                 RedisErrorKind::Authorization,
                 "Database operation denied by host policy",
             ));
         }
+        record_database_target(match self.target.profile_name.as_deref() {
+            Some(name) => DatabaseTarget::Profile(name),
+            None => DatabaseTarget::ConfiguredUrl,
+        });
         // One fixed client per process, initialized only by a permitted call.
         // Failed initialization may retry the SAME target, never another profile.
         let connected = self
@@ -219,6 +233,9 @@ pub(crate) fn router(
 }
 
 #[cfg(test)]
+pub(crate) use tests::offline_audit_router;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use redisctl_core::{Profile, ProfileCredentials};
@@ -249,6 +266,32 @@ mod tests {
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    pub(crate) fn offline_audit_router(
+        profile: bool,
+        visible: bool,
+        toolsets: &std::collections::HashMap<String, crate::policy::ToolsetKind>,
+    ) -> McpRouter {
+        let mut target = if profile {
+            resolve_from_config(Some(&config()), &names(&["second"]), None, false)
+        } else {
+            resolve_from_config(None, &[], Some("redis://:target-secret@127.0.0.1/0"), false)
+        }
+        .unwrap();
+        // Exercise the normal executor with a connection setup error before I/O.
+        target.url = "invalid-test-transport".to_string();
+        let policy = Arc::new(Policy::new(
+            crate::PolicyConfig::default(),
+            toolsets.clone(),
+            "pilot-audit-test".to_string(),
+        ));
+        let visible = if visible {
+            HashSet::from(["redis_get".to_string()])
+        } else {
+            HashSet::new()
+        };
+        router(target, Options::default(), policy, visible).unwrap()
     }
 
     #[test]

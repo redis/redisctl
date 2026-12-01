@@ -77,6 +77,29 @@ Audit events are emitted as structured JSON via the `tracing` crate with `target
 | `tool_denied` | Tool call was blocked by the router or a handler-time policy guard |
 | `tool_error` | Tool call failed with an error |
 
+### Database Targets
+
+Database audit records can include `database_target` at any audit level,
+independent of `include_args`. The field describes selection before the
+connection attempt, so a connection or command error can still carry a target.
+
+| Value | Meaning |
+|-------|---------|
+| `profile:<name>` | The selected configured profile resolved successfully. Names must be 1–64 ASCII characters, start with a letter or digit, and contain only letters, digits, underscores, or hyphens. Use non-sensitive profile names. |
+| `configured_url` | The process-selected URL. This source label identifies one fixed URL within the process. |
+| `redacted` | A permitted per-call URL or a resolved profile whose name falls outside the allowed format. |
+| `resolution_failed` | Legacy target resolution failed, including when no default target was available. |
+| `unresolved` | Policy denied the call before target selection. |
+
+Other calls that stop before selection or never select a target omit the field.
+For example, a database call with invalid tool arguments fails before selection.
+Other toolsets omit the field.
+
+Legacy selection checks a per-call URL first, then an explicit profile, then
+the process-configured URL and the default profile path. The pilot reports its
+startup-resolved target after the executor's policy check. Neither backend
+looks up a target for audit logging.
+
 ### With Arguments
 
 When `include_args = true`, an `arguments` field is added containing the tool's input parameters. Built-in credential fields and the additional fields listed in `redact_fields` are replaced with `[REDACTED]`:
@@ -101,6 +124,11 @@ sanitized. The arbitrary-command tools retain the command name for diagnosis
 but always redact every positional operand, since Redis command arguments can
 carry credentials or application secrets. These mandatory protections cannot
 be disabled by changing `redact_fields`.
+
+Database audit records replace top-level `url` and `profile` arguments with
+`[REDACTED]` regardless of value type or whether selection succeeds.
+Non-null database argument payloads outside the expected object shape are
+redacted in full.
 
 ## Routing Audit Logs
 

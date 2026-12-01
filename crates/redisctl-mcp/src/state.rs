@@ -134,6 +134,12 @@ impl AppState {
         }
     }
 
+    #[cfg(all(test, feature = "database"))]
+    pub(crate) fn with_database_config_for_tests(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
+    }
+
     /// Return the credential source used to resolve platform clients.
     pub fn credential_source(&self) -> &CredentialSource {
         &self.credential_source
@@ -284,6 +290,15 @@ impl AppState {
     /// If profile is `None`, uses the first configured profile or default from config
     #[cfg(feature = "database")]
     pub fn database_url_for_profile(&self, profile: Option<&str>) -> Result<String> {
+        self.resolve_database_profile_url(profile)
+            .map(|(url, _)| url)
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) fn resolve_database_profile_url(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<(String, &str)> {
         let config = self
             .config
             .as_ref()
@@ -297,9 +312,9 @@ impl AppState {
             .resolve_database_profile(profile_to_use.as_deref())
             .context("Failed to resolve database profile")?;
 
-        let profile_config = config
+        let (configured_name, profile_config) = config
             .profiles
-            .get(&resolved_name)
+            .get_key_value(&resolved_name)
             .with_context(|| format!("Profile '{}' not found", resolved_name))?;
 
         let (host, port, password, tls, username, database) = profile_config
@@ -324,7 +339,10 @@ impl AppState {
             String::new()
         };
 
-        Ok(format!("{}://{}{}:{}{}", scheme, auth, host, port, db_path))
+        Ok((
+            format!("{}://{}{}:{}{}", scheme, auth, host, port, db_path),
+            configured_name.as_str(),
+        ))
     }
 
     /// Get or create a cached Redis connection for a resolved URL.
