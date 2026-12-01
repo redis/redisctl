@@ -624,14 +624,19 @@ async fn run_inner(
             _ => "Cache the most expensive read path in Redis with a 60-second TTL.".to_string(),
         }
     };
-    // Without sh the launcher cannot start the server; the note above says why.
-    let pickup = if plan.database_url().is_some() && !plan.mcp_shell_missing() {
-        "the redis MCP server and the skills"
+    let redis_agents = plan.redis_mcp_agents();
+    let redis_mcp = if redis_agents.is_empty() {
+        String::new()
     } else {
-        "the skills"
+        let names = redis_agents
+            .iter()
+            .map(engine::Agent::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" Redis MCP is configured for {names}.")
     };
     println!(
-        "\n{}\n  1. Start your coding agent here ({names}) - it picks up {pickup} in {}.\n  2. Try asking it: {}\n",
+        "\n{}\n  1. Start your coding agent here ({names}) to use the skills in {}.{redis_mcp}\n  2. Try asking it: {}\n",
         bold("Next steps"),
         report.skills_dir,
         bold(&format!("\"{suggestion}\""))
@@ -640,20 +645,18 @@ async fn run_inner(
 }
 
 fn mcp_notes(plan: &engine::Plan) {
-    if plan.mcp_runner_missing() {
-        println!(
-            "{}",
-            yellow(
-                "\n  note: neither uvx nor Docker found - .mcp.json is written for uvx; install uv (https://docs.astral.sh/uv/) to use it."
-            )
+    let mut notes = Vec::new();
+    if plan.mcp_launcher_missing() {
+        notes.push(
+            "Init could not find redisctl on PATH. Add a version of redisctl with the native MCP launcher to each MCP client's PATH."
         );
     }
-    if plan.mcp_shell_missing() {
-        println!(
-            "{}",
-            yellow(
-                "\n  note: the MCP launcher runs through sh, which is not on PATH - on Windows use WSL or put Git Bash's sh on PATH."
-            )
+    if plan.mcp_runner_missing() {
+        notes.push(
+            "Neither uvx nor Docker was found. The Redis MCP config uses uvx. Install uv (https://docs.astral.sh/uv/) to start it."
         );
+    }
+    if !notes.is_empty() {
+        println!("\n  {}", yellow(&notes.join(" ")));
     }
 }

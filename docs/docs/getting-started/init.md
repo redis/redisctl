@@ -92,9 +92,15 @@ User-supplied URLs and literal addresses do not use this gate.
 the generated skill are credential-free and safe to commit: the MCP launcher reads
 `REDIS_URL` from `.env` when the agent starts the server (without executing the
 file) and hands the server the password through its environment, never on a command
-line other users can see. The launcher runs through `sh`: on native Windows, use WSL or
-put Git Bash's `sh` on PATH, and init notes when it finds no `sh`. Passwords are masked in all terminal output. A new `.env` is readable
-only by you, `.gitignore` covers it before it is written, and a `.env` that git
+line other users can see. Percent-encode reserved characters in Redis userinfo
+and use `%40` for literal `@` characters in ambiguous URL suffixes. The Redis and
+Context Retriever entries require a version of `redisctl` with the native MCP
+launcher on each client's PATH on Windows, macOS and Linux. Re-run `redisctl init`
+to update older entries. Use a credential-free Context Retriever endpoint and put
+the scoped key in `CONTEXT_RETRIEVER_AGENT_KEY`. Passwords are masked in terminal
+output.
+A new `.env` is readable only by you, `.gitignore` covers it before it is
+written, and a `.env` that git
 already tracks is refused rather than handed a secret. So are a `.env` or `.gitignore`
 that is a symlink, and a `.env` that is the same file as `.env.example`: each could
 put the password in a committed file or leave `.env` unignored. In a git repository,

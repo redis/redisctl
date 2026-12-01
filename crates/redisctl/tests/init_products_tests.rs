@@ -595,7 +595,7 @@ async fn all_three_products_compose_and_complete_validates_every_one() {
     // The bridge entry reads the key from .env at launch; the config never holds it.
     let mcp = read(project.path(), ".mcp.json");
     assert!(mcp.contains("context-retriever"), "{mcp}");
-    assert!(mcp.contains("${CONTEXT_RETRIEVER_AGENT_KEY}"), "{mcp}");
+    assert!(mcp.contains("__mcp-launch"), "{mcp}");
     assert!(!mcp.contains(KEY), "{mcp}");
 
     std::fs::write(
