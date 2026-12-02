@@ -390,6 +390,10 @@ fn load_config_for_prefix(config_file: Option<&str>) -> Option<Config> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Mixed rustls features need a provider; preserve a host choice and ignore install races.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
     clap_complete::CompleteEnv::with_factory(cli::Cli::command).complete();
 
     let args: Vec<String> = std::env::args().collect();

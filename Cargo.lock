@@ -3364,6 +3364,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.1",
  "rpassword",
+ "rustls",
  "serde",
  "serde_json",
  "serde_norway",
