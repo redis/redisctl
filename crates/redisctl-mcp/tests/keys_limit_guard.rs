@@ -1,7 +1,8 @@
 #![cfg(feature = "database")]
 //! Synthetic RESP regressions: `limit: 0` on `redis_keys`/`redis_scan` must be
 //! refused up front instead of scanning and reporting "No keys found"; same for
-//! `sample_size: 0` on `redis_hotkeys`.
+//! `sample_size: 0` on `redis_hotkeys`, and `count: 0` on `redis_lpop`/`redis_rpop`
+//! (an empty pop must not be reported as an empty list).
 
 mod support;
 
@@ -254,5 +255,76 @@ async fn xrange_and_slowlog_refuse_zero_count_without_querying() {
             message.contains("count must be at least 1"),
             "{name}: {message}"
         );
+    }
+}
+
+#[tokio::test]
+async fn lpop_and_rpop_refuse_zero_count_without_popping() {
+    for (make_tool, name, input) in [
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            json!({"key": "list", "count": 0}),
+        ),
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            json!({"key": "list", "count": "0"}),
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            json!({"key": "list", "count": 0}),
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            json!({"key": "list", "count": "0"}),
+        ),
+    ] {
+        let result = run(make_tool, input, None).await;
+        assert!(result.is_error, "{name}: expected tool error: {result:?}");
+        let message = text(&result);
+        assert!(
+            message.contains("count must be at least 1"),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lpop_and_rpop_positive_count_still_pops() {
+    for (make_tool, name, count, command, expected) in [
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            1,
+            &["LPOP", "list", "1"][..],
+            "LPOP 'list': [a]",
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            2,
+            &["RPOP", "list", "2"][..],
+            "RPOP 'list': [a, b]",
+        ),
+    ] {
+        let reply = if count == 1 {
+            "*1\r\n$1\r\na\r\n"
+        } else {
+            "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        };
+        let result = run(
+            make_tool,
+            json!({"key": "list", "count": count}),
+            Some((command, reply)),
+        )
+        .await;
+        assert!(
+            !result.is_error,
+            "{name}: unexpected tool error: {result:?}"
+        );
+        assert_eq!(text(&result), expected, "{name}");
     }
 }
