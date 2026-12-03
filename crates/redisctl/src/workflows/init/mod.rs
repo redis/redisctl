@@ -456,6 +456,14 @@ async fn run_inner(
         None => "Iris guidance only; no product runtime selected".to_string(),
     };
 
+    if let Some(warning) = plan.env_permissions_warning() {
+        println!(
+            "{}  {}",
+            output::rail_gap(),
+            yellow(&format!("Warning: {warning}"))
+        );
+    }
+
     if dry {
         println!("{}\n", output::rail_end("plan ready"));
         println!(

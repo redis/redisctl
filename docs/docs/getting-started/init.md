@@ -106,6 +106,11 @@ An existing file where an output needs a directory is refused without writing
 project files. Preflight does not reserve the paths: permissions or concurrent
 changes can still cause a write to fail later.
 
+On Unix, init warns when it plans to add a new credential to an existing
+group- or world-readable `.env`, including with `--dry-run`. The warning shows
+the file's mode. Init preserves that mode. Run `chmod 600 .env` to restrict
+access before adding credentials.
+
 ## Pinned tools
 
 The MCP configs launch exact releases: redis-mcp-server through uvx, the `mcp/redis`
