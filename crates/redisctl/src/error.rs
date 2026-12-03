@@ -141,6 +141,13 @@ pub enum RedisCtlError {
     #[error("API error: {message}")]
     ApiError { message: String },
 
+    /// HTTP response error. Enterprise's generic 5xx variant has no exact status.
+    #[error("API error: {message}")]
+    HttpApiError {
+        status: Option<u16>,
+        message: String,
+    },
+
     #[error("Invalid input: {message}")]
     InvalidInput { message: String },
 
@@ -282,11 +289,15 @@ impl RedisCtlError {
                 "Verify the URL: redisctl profile show <profile>".to_string(),
                 "Test connectivity: redisctl profile validate --connect".to_string(),
             ],
-            RedisCtlError::ApiError { message } if message.contains("404") => vec![
-                "Verify the resource ID is correct".to_string(),
-                "List available resources to find the correct ID".to_string(),
-                "Check that you're using the correct profile".to_string(),
-            ],
+            RedisCtlError::ApiError { .. } | RedisCtlError::HttpApiError { .. }
+                if self.exit_code() == exit_code::NOT_FOUND =>
+            {
+                vec![
+                    "Verify the resource ID is correct".to_string(),
+                    "List available resources to find the correct ID".to_string(),
+                    "Check that you're using the correct profile".to_string(),
+                ]
+            }
             RedisCtlError::ProfileTypeMismatch {
                 expected_type,
                 available_profiles,
@@ -367,7 +378,7 @@ impl RedisCtlError {
             RedisCtlError::NoProfileConfigured { .. } => "no_profile_configured",
             RedisCtlError::MissingCredentials { .. } => "missing_credentials",
             RedisCtlError::AuthenticationFailed { .. } => "authentication_failed",
-            RedisCtlError::ApiError { .. } => "api_error",
+            RedisCtlError::ApiError { .. } | RedisCtlError::HttpApiError { .. } => "api_error",
             RedisCtlError::InvalidInput { .. } => "invalid_input",
             RedisCtlError::Cancelled { .. } | RedisCtlError::OverwriteCancelled { .. } => {
                 "cancelled"
@@ -400,10 +411,14 @@ impl RedisCtlError {
 
             RedisCtlError::AuthenticationFailed { .. } => exit_code::AUTH,
 
-            // The only variant that carries a server status, so it is the only
-            // place not-found, conflict and rate-limited can come from. The
-            // status is recovered from the message, as `suggestions` already
-            // does for 404.
+            RedisCtlError::HttpApiError { status, .. } => match status {
+                Some(404) => exit_code::NOT_FOUND,
+                Some(409) => exit_code::CONFLICT,
+                Some(429) => exit_code::RATE_LIMITED,
+                _ => exit_code::UPSTREAM,
+            },
+
+            // Preserve classification for callers that supply only a message.
             RedisCtlError::ApiError { message } => {
                 if message.contains("404") {
                     exit_code::NOT_FOUND
@@ -492,61 +507,82 @@ impl RedisCtlError {
 
 impl From<redis_cloud::CloudError> for RedisCtlError {
     fn from(err: redis_cloud::CloudError) -> Self {
-        match err {
-            redis_cloud::CloudError::AuthenticationFailed { message } => {
-                RedisCtlError::AuthenticationFailed {
+        use redis_cloud::CloudError;
+
+        let status = match err {
+            CloudError::AuthenticationFailed { message } => {
+                return RedisCtlError::AuthenticationFailed {
                     message,
                     profile_name: "<unknown>".to_string(),
-                }
+                };
             }
-            redis_cloud::CloudError::ConnectionError(message) => {
-                RedisCtlError::ConnectionError { message }
+            CloudError::ConnectionError(message) => {
+                return RedisCtlError::ConnectionError { message };
             }
-            _ => RedisCtlError::ApiError {
-                message: err.to_string(),
-            },
+            CloudError::BadRequest { .. } => 400,
+            CloudError::Forbidden { .. } => 403,
+            CloudError::NotFound { .. } => 404,
+            CloudError::PreconditionFailed => 412,
+            CloudError::RateLimited { .. } => 429,
+            CloudError::InternalServerError { .. } => 500,
+            CloudError::ServiceUnavailable { .. } => 503,
+            CloudError::ApiError { code, .. } => code,
+            CloudError::Request(_) | CloudError::JsonError(_) => {
+                return RedisCtlError::ApiError {
+                    message: err.to_string(),
+                };
+            }
+        };
+        RedisCtlError::HttpApiError {
+            status: Some(status),
+            message: err.to_string(),
         }
     }
 }
 
 impl From<redis_enterprise::RestError> for RedisCtlError {
     fn from(err: redis_enterprise::RestError) -> Self {
-        match err {
-            redis_enterprise::RestError::AuthenticationFailed => {
-                RedisCtlError::AuthenticationFailed {
+        use redis_enterprise::RestError;
+
+        let (status, message) = match err {
+            RestError::AuthenticationFailed => {
+                return RedisCtlError::AuthenticationFailed {
                     message: "Authentication failed".to_string(),
                     profile_name: "<unknown>".to_string(),
-                }
+                };
             }
-            redis_enterprise::RestError::Unauthorized => RedisCtlError::AuthenticationFailed {
-                message: "401 Unauthorized: Invalid username or password. Check your credentials."
-                    .to_string(),
-                profile_name: "<unknown>".to_string(),
-            },
-            redis_enterprise::RestError::NotFound => RedisCtlError::ApiError {
-                message: "404 Not Found: The requested resource does not exist".to_string(),
-            },
-            redis_enterprise::RestError::ApiError { code, message } => RedisCtlError::ApiError {
-                message: format!("HTTP {}: {}", code, message),
-            },
-            redis_enterprise::RestError::ServerError(msg) => RedisCtlError::ApiError {
-                message: format!("Server error (5xx): {}", msg),
-            },
-            redis_enterprise::RestError::RequestFailed(reqwest_err) => {
-                RedisCtlError::ConnectionError {
-                    message: reqwest_err.to_string(),
-                }
+            RestError::Unauthorized => {
+                return RedisCtlError::AuthenticationFailed {
+                    message:
+                        "401 Unauthorized: Invalid username or password. Check your credentials."
+                            .to_string(),
+                    profile_name: "<unknown>".to_string(),
+                };
             }
-            redis_enterprise::RestError::ConnectionError(msg) => {
-                RedisCtlError::ConnectionError { message: msg }
+            RestError::NotFound => (
+                Some(404),
+                "404 Not Found: The requested resource does not exist".to_string(),
+            ),
+            RestError::ApiError { code, message } => {
+                (Some(code), format!("HTTP {code}: {message}"))
             }
-            redis_enterprise::RestError::ValidationError(msg) => {
-                RedisCtlError::InvalidInput { message: msg }
+            RestError::ServerError(message) => (None, format!("Server error (5xx): {message}")),
+            RestError::AlreadyExists | RestError::Conflict(_) => (Some(409), err.to_string()),
+            RestError::RateLimited { .. } => (Some(429), err.to_string()),
+            RestError::ClusterBusy => (Some(503), err.to_string()),
+            RestError::RequestFailed(message) | RestError::ConnectionError(message) => {
+                return RedisCtlError::ConnectionError { message };
             }
-            _ => RedisCtlError::ApiError {
-                message: err.to_string(),
-            },
-        }
+            RestError::ValidationError(message) => {
+                return RedisCtlError::InvalidInput { message };
+            }
+            _ => {
+                return RedisCtlError::ApiError {
+                    message: err.to_string(),
+                };
+            }
+        };
+        RedisCtlError::HttpApiError { status, message }
     }
 }
 
@@ -758,6 +794,147 @@ mod tests {
             api("Server error (5xx): boom").exit_code(),
             exit_code::UPSTREAM
         );
+        let legacy = api("HTTP 409: resource 404 already exists");
+        assert_eq!(legacy.exit_code(), exit_code::NOT_FOUND);
+        assert_eq!(legacy.suggestions().len(), 3);
+    }
+
+    const HTTP_STATUS_CASES: [(u16, &str, i32); 5] = [
+        (
+            404,
+            "Conflict (409) while serving request 429",
+            exit_code::NOT_FOUND,
+        ),
+        (409, "Resource 404 was not found", exit_code::CONFLICT),
+        (
+            429,
+            "Resource 404 conflicts with request 409",
+            exit_code::RATE_LIMITED,
+        ),
+        (
+            500,
+            "Upstream failed for resources 404, 409, and 429",
+            exit_code::UPSTREAM,
+        ),
+        (
+            503,
+            "Upstream failed for resources 404, 409, and 429",
+            exit_code::UPSTREAM,
+        ),
+    ];
+
+    fn assert_api_diagnostic(err: RedisCtlError, expected_exit: i32, message: &str) {
+        let tips = if expected_exit == exit_code::NOT_FOUND {
+            vec![
+                "Verify the resource ID is correct",
+                "List available resources to find the correct ID",
+                "Check that you're using the correct profile",
+            ]
+        } else {
+            vec![]
+        };
+        assert_eq!(err.exit_code(), expected_exit, "{err}");
+        assert_eq!(err.to_string(), message);
+        assert_eq!(
+            err.envelope(),
+            serde_json::json!({
+                "error": {
+                    "code": "api_error",
+                    "exit_code": expected_exit,
+                    "message": message,
+                    "tips": tips,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn cloud_api_diagnostics_use_http_status() {
+        use redis_cloud::CloudError;
+
+        for (code, message, expected_exit) in HTTP_STATUS_CASES {
+            let err = CloudError::ApiError {
+                code,
+                message: message.into(),
+            };
+            assert_api_diagnostic(
+                err.into(),
+                expected_exit,
+                &format!("API error: API error ({code}): {message}"),
+            );
+
+            let typed = match code {
+                404 => CloudError::NotFound {
+                    message: message.into(),
+                },
+                429 => CloudError::RateLimited {
+                    message: message.into(),
+                },
+                500 => CloudError::InternalServerError {
+                    message: message.into(),
+                },
+                503 => CloudError::ServiceUnavailable {
+                    message: message.into(),
+                },
+                _ => continue,
+            };
+            let display = format!("API error: {typed}");
+            assert_api_diagnostic(typed.into(), expected_exit, &display);
+        }
+    }
+
+    #[test]
+    fn enterprise_api_diagnostics_use_http_status() {
+        use redis_enterprise::RestError;
+
+        for (code, message, expected_exit) in HTTP_STATUS_CASES {
+            let err = RestError::ApiError {
+                code,
+                message: message.into(),
+            };
+            assert_api_diagnostic(
+                err.into(),
+                expected_exit,
+                &format!("API error: HTTP {code}: {message}"),
+            );
+        }
+
+        for (err, expected_exit, display) in [
+            (
+                RestError::NotFound,
+                exit_code::NOT_FOUND,
+                "API error: 404 Not Found: The requested resource does not exist",
+            ),
+            (
+                RestError::AlreadyExists,
+                exit_code::CONFLICT,
+                "API error: Resource already exists",
+            ),
+            (
+                RestError::Conflict("Resource 404 was not found".into()),
+                exit_code::CONFLICT,
+                "API error: Conflict: Resource 404 was not found",
+            ),
+            (
+                RestError::RateLimited {
+                    retry_after: Some(std::time::Duration::from_secs(404)),
+                },
+                exit_code::RATE_LIMITED,
+                "API error: Rate limited (retry after 404s)",
+            ),
+            (
+                RestError::ServerError("Upstream failed for resources 404, 409, and 429".into()),
+                exit_code::UPSTREAM,
+                "API error: Server error (5xx): Upstream failed for resources 404, 409, and 429",
+            ),
+            (
+                RestError::ClusterBusy,
+                exit_code::UPSTREAM,
+                "API error: Cluster is busy or unavailable",
+            ),
+        ] {
+            assert_api_diagnostic(err.into(), expected_exit, display);
+        }
     }
 
     // The envelope is the script-facing contract: it must carry the same exit
