@@ -163,12 +163,14 @@ pub async fn get_cluster_policy(
     // Cluster policies are typically part of the cluster info or a separate endpoint
     let policy = match client.get_raw("/v1/cluster/policy").await {
         Ok(result) => result,
-        Err(_) => match client.get_raw("/v1/cluster/policies").await {
+        Err(e) if e.is_not_found() => match client.get_raw("/v1/cluster/policies").await {
             Ok(result) => result,
-            Err(_) => serde_json::json!({
+            Err(e) if e.is_not_found() => serde_json::json!({
                 "message": "Policy endpoint not available"
             }),
+            Err(e) => return Err(RedisCtlError::from(e)),
         },
+        Err(e) => return Err(RedisCtlError::from(e)),
     };
 
     let data = handle_output(policy, output_format, query)?;
