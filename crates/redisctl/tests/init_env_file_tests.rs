@@ -116,7 +116,8 @@ fn a_new_env_is_private_to_the_owner_and_an_existing_one_keeps_its_mode() {
     fresh
         .init(&["--url", "redis://default:s3cret@127.0.0.1:9"])
         .assert()
-        .code(10);
+        .code(10)
+        .stdout(predicate::str::contains("chmod 600 .env").not());
     assert_eq!(mode(&fresh), 0o600, "{:o}", mode(&fresh));
 
     let existing = Sandbox::new();
@@ -129,9 +130,106 @@ fn a_new_env_is_private_to_the_owner_and_an_existing_one_keeps_its_mode() {
     existing
         .init(&["--url", "redis://127.0.0.1:9"])
         .assert()
-        .code(10);
+        .code(10)
+        .stdout(predicate::str::contains("chmod 600 .env").not());
     assert!(existing.read_env().contains("REDIS_URL="));
     assert_eq!(mode(&existing), 0o644, "{:o}", mode(&existing));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_credentials_in_readable_env_warn_once_without_changing_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for mode in [0o640, 0o604] {
+        let sandbox = Sandbox::new();
+        let original = "REDIS_URL=redis://old:1\nLANGCACHE_API_KEY=<LANGCACHE_API_KEY>\n";
+        sandbox.write_env(original);
+        let env = sandbox.project.path().join(".env");
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(mode)).unwrap();
+        let args = [
+            "--url",
+            "redis://default:newRedisPw@127.0.0.1:9",
+            "--langcache",
+            "https://127.0.0.1:9",
+            "--cache",
+            "c1",
+            "--api-key",
+            "newProductKey",
+        ];
+        for (flags, code) in [(&["--dry-run"][..], 0), (&[][..], 10)] {
+            sandbox
+                .init(&[flags, &args].concat())
+                .env_remove("LANGCACHE_API_KEY")
+                .assert()
+                .code(code)
+                .stdout(predicate::str::contains("chmod 600 .env").count(1))
+                .stdout(predicate::str::contains(format!("mode {mode:04o}")))
+                .stderr(predicate::str::contains("chmod 600 .env").not())
+                .stdout(predicate::str::contains("newRedisPw").not())
+                .stderr(predicate::str::contains("newRedisPw").not())
+                .stdout(predicate::str::contains("newProductKey").not())
+                .stderr(predicate::str::contains("newProductKey").not());
+            assert_eq!(
+                std::fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            if code == 0 {
+                assert_eq!(sandbox.read_env(), original);
+            }
+        }
+        let updated = sandbox.read_env();
+        assert!(updated.contains("newRedisPw"));
+        assert!(updated.contains("newProductKey"));
+
+        sandbox
+            .init(&[&["--dry-run"][..], &args].concat())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("chmod 600 .env").not());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_new_product_key_in_a_readable_env_warns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.write_env("A=1\n");
+    let env = sandbox.project.path().join(".env");
+    let args = [
+        "--dry-run",
+        "--langcache",
+        "https://127.0.0.1:9",
+        "--cache",
+        "c1",
+    ];
+    let with_key = [&args[..], &["--api-key", "newProductKey"]].concat();
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+    sandbox
+        .init(&args)
+        .env_remove("LANGCACHE_API_KEY")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("chmod 600 .env").not());
+    sandbox
+        .init(&with_key)
+        .env_remove("LANGCACHE_API_KEY")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("chmod 600 .env").count(1))
+        .stdout(predicate::str::contains("newProductKey").not());
+
+    for mode in [0o600, 0o622] {
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(mode)).unwrap();
+        sandbox
+            .init(&with_key)
+            .env_remove("LANGCACHE_API_KEY")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("chmod 600 .env").not());
+    }
 }
 
 #[test]

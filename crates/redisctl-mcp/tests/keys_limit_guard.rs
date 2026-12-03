@@ -1,7 +1,8 @@
 #![cfg(feature = "database")]
 //! Synthetic RESP regressions: `limit: 0` on `redis_keys`/`redis_scan` must be
 //! refused up front instead of scanning and reporting "No keys found"; same for
-//! `sample_size: 0` on `redis_hotkeys`.
+//! `sample_size: 0` on `redis_hotkeys`, and `count: 0` on `redis_lpop`/`redis_rpop`
+//! (an empty pop must not be reported as an empty list).
 
 mod support;
 
@@ -56,14 +57,27 @@ async fn run(
     input: Value,
     expected: Option<(&[&str], &str)>,
 ) -> tower_mcp::CallToolResult {
+    let script: Vec<_> = expected.into_iter().collect();
+    run_script(make_tool, input, &script).await
+}
+
+/// Like [`run`], but the server expects each command in `script`, in order.
+async fn run_script(
+    make_tool: impl FnOnce(std::sync::Arc<redisctl_mcp::AppState>) -> Tool,
+    input: Value,
+    script: &[(&[&str], &str)],
+) -> tower_mcp::CallToolResult {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let expected: Option<(Vec<String>, String)> = expected.map(|(command, reply)| {
-        (
-            command.iter().map(|arg| (*arg).to_string()).collect(),
-            reply.to_string(),
-        )
-    });
+    let script: Vec<(Vec<String>, String)> = script
+        .iter()
+        .map(|(command, reply)| {
+            (
+                command.iter().map(|arg| (*arg).to_string()).collect(),
+                (*reply).to_string(),
+            )
+        })
+        .collect();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let (read, mut write) = socket.into_split();
@@ -75,7 +89,7 @@ async fn run(
             assert_eq!(&handshake[..3], &["CLIENT", "SETINFO", field]);
             write.write_all(b"+OK\r\n").await.unwrap();
         }
-        if let Some((command, reply)) = expected {
+        for (command, reply) in script {
             assert_eq!(read_command(&mut reader).await, command);
             write.write_all(reply.as_bytes()).await.unwrap();
         }
@@ -229,6 +243,32 @@ async fn keys_and_scan_dedupe_repeated_keys() {
 }
 
 #[tokio::test]
+async fn hotkeys_dedupe_repeated_keys() {
+    let result = run_script(
+        redis::hotkeys,
+        json!({"pattern": "k*"}),
+        &[
+            (
+                &SCAN_KEYS,
+                "*2\r\n$1\r\n0\r\n*2\r\n$2\r\nk1\r\n$2\r\nk1\r\n",
+            ),
+            (&["TYPE", "k1"], "+string\r\n"),
+            (&["MEMORY", "USAGE", "k1"], ":100\r\n"),
+        ],
+    )
+    .await;
+    assert!(!result.is_error, "unexpected tool error: {result:?}");
+    let output = text(&result);
+    assert!(output.contains("Keys scanned: 1\n"), "{output}");
+    assert!(
+        output.contains("Total memory sampled: 100 bytes\n"),
+        "{output}"
+    );
+    assert!(output.contains("  string: 1\n"), "{output}");
+    assert!(output.contains("Top 1 Keys by Memory:"), "{output}");
+}
+
+#[tokio::test]
 async fn xrange_and_slowlog_refuse_zero_count_without_querying() {
     for (make_tool, name, input) in [
         (
@@ -254,5 +294,76 @@ async fn xrange_and_slowlog_refuse_zero_count_without_querying() {
             message.contains("count must be at least 1"),
             "{name}: {message}"
         );
+    }
+}
+
+#[tokio::test]
+async fn lpop_and_rpop_refuse_zero_count_without_popping() {
+    for (make_tool, name, input) in [
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            json!({"key": "list", "count": 0}),
+        ),
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            json!({"key": "list", "count": "0"}),
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            json!({"key": "list", "count": 0}),
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            json!({"key": "list", "count": "0"}),
+        ),
+    ] {
+        let result = run(make_tool, input, None).await;
+        assert!(result.is_error, "{name}: expected tool error: {result:?}");
+        let message = text(&result);
+        assert!(
+            message.contains("count must be at least 1"),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lpop_and_rpop_positive_count_still_pops() {
+    for (make_tool, name, count, command, expected) in [
+        (
+            redis::lpop as fn(_) -> Tool,
+            "redis_lpop",
+            1,
+            &["LPOP", "list", "1"][..],
+            "LPOP 'list': [a]",
+        ),
+        (
+            redis::rpop as fn(_) -> Tool,
+            "redis_rpop",
+            2,
+            &["RPOP", "list", "2"][..],
+            "RPOP 'list': [a, b]",
+        ),
+    ] {
+        let reply = if count == 1 {
+            "*1\r\n$1\r\na\r\n"
+        } else {
+            "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        };
+        let result = run(
+            make_tool,
+            json!({"key": "list", "count": count}),
+            Some((command, reply)),
+        )
+        .await;
+        assert!(
+            !result.is_error,
+            "{name}: unexpected tool error: {result:?}"
+        );
+        assert_eq!(text(&result), expected, "{name}");
     }
 }

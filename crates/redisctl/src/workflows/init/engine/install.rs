@@ -507,7 +507,7 @@ fn decide_product(
             return no_sdk(format!(
                 "no {} SDK - call the REST API at {}",
                 project.runtime.as_str(),
-                product.url()
+                product.display_url()
             ));
         }
     };
@@ -881,6 +881,18 @@ mod tests {
         })
         .preview();
         assert_eq!(change.status, Status::Unchanged);
+    }
+
+    #[test]
+    fn rest_api_hint_never_shows_endpoint_userinfo() {
+        let dir = dir_with(&[("go.mod", "module x\n")]);
+        let project = project_in(dir.path());
+        let mut product = langcache();
+        product.url = "https://user:s3cret@l.example/v1".to_string();
+        let sdk = decide_product(dir.path(), &project, &product, &|_| true).preview();
+        assert!(sdk.note.contains("https://l.example/v1"), "{}", sdk.note);
+        assert!(!sdk.note.contains("s3cret"), "{}", sdk.note);
+        assert!(!sdk.note.contains("user"), "{}", sdk.note);
     }
 
     #[test]

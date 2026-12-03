@@ -1075,6 +1075,61 @@ async fn test_cloud_database_list_warns_when_subscription_fetch_fails() {
 }
 
 #[tokio::test]
+async fn test_enterprise_license_report_warns_when_a_profile_fetch_fails() {
+    let temp_dir = TempDir::new().unwrap();
+    let healthy = MockServer::start().await;
+    let broken = MockServer::start().await;
+
+    let profile = |name: &str, url: String| {
+        format!(
+            r#"
+[profiles.{name}]
+deployment_type = "enterprise"
+url = "{url}"
+username = "admin@redis.local"
+password = "test-password"
+insecure = true
+"#
+        )
+    };
+    std::fs::write(
+        temp_dir.path().join("config.toml"),
+        profile("healthy", healthy.uri()) + &profile("broken", broken.uri()),
+    )
+    .unwrap();
+
+    for (server, cluster_status) in [(&healthy, 200), (&broken, 500)] {
+        Mock::given(method("GET"))
+            .and(path("/v1/license"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"cluster_name": "cluster-ok"})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/cluster"))
+            .respond_with(
+                ResponseTemplate::new(cluster_status)
+                    .set_body_json(json!({"error": "upstream-detail-must-not-leak"})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    test_cmd(&temp_dir)
+        .args(["-o", "json", "enterprise", "workflow", "license", "report"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("healthy"))
+        .stdout(predicate::str::contains("broken").not())
+        .stderr(predicate::str::contains("profile 'broken'"))
+        .stderr(predicate::str::contains("cluster info"))
+        .stderr(predicate::str::contains("(server error)"))
+        .stderr(predicate::str::contains("upstream-detail-must-not-leak").not())
+        .stderr(predicate::str::contains(broken.uri()).not());
+}
+
+#[tokio::test]
 async fn test_enterprise_crdb_operations() {
     let temp_dir = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -2024,4 +2079,60 @@ async fn enterprise_session_revocation_reports_success_after_api_success() {
         .assert()
         .success()
         .stdout(predicate::str::contains("All sessions for user 42 revoked"));
+}
+
+// `enterprise alerts get` must report a failed request as such, not as a
+// missing alert: only a 404 means "try the next alert source".
+#[tokio::test]
+async fn test_enterprise_alerts_get_propagates_request_errors() {
+    for status in [401, 500] {
+        let temp_dir = TempDir::new().unwrap();
+        let mock_server = MockServer::start().await;
+        create_enterprise_profile(&temp_dir, &mock_server.uri()).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/cluster/alerts/1"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&mock_server)
+            .await;
+
+        test_cmd(&temp_dir)
+            .args(["enterprise", "alerts", "get", "1"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Failed to get alert 1 from /v1/cluster/alerts/1",
+            ))
+            .stderr(predicate::str::contains("not found").not());
+    }
+}
+
+// A 404 from one source still falls through to the next one.
+#[tokio::test]
+async fn test_enterprise_alerts_get_falls_through_on_404() {
+    let temp_dir = TempDir::new().unwrap();
+    let mock_server = MockServer::start().await;
+    create_enterprise_profile(&temp_dir, &mock_server.uri()).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/alerts/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "node_cpu_utilization": { "enabled": true, "state": true }
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    test_cmd(&temp_dir)
+        .args(["-o", "json", "enterprise", "alerts", "get", "2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("node_cpu_utilization"));
+
+    // No source has the alert: every route answers 404.
+    test_cmd(&temp_dir)
+        .args(["enterprise", "alerts", "get", "9"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Alert with UID 9 not found"));
 }

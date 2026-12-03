@@ -456,6 +456,14 @@ async fn run_inner(
         None => "Iris guidance only; no product runtime selected".to_string(),
     };
 
+    if let Some(warning) = plan.env_permissions_warning() {
+        println!(
+            "{}  {}",
+            output::rail_gap(),
+            yellow(&format!("Warning: {warning}"))
+        );
+    }
+
     if dry {
         println!("{}\n", output::rail_end("plan ready"));
         println!(
@@ -547,7 +555,7 @@ async fn run_inner(
                 "{} {}  {}",
                 ok("✓"),
                 product.label(),
-                dim(&format!("({proof} - {})", product.url()))
+                dim(&format!("({proof} - {})", product.display_url()))
             ),
             Err(e) => {
                 println!("{} {}  {e}", output::red("✗"), product.label());
@@ -558,7 +566,7 @@ async fn run_inner(
                 return Err(RedisCtlError::Other(format!(
                     "could not use {} at {}.\n  Check {id_part}that {} matches the one shown in the console.\n  .env already holds the values that were rejected - correct or remove them before re-running.",
                     product.label(),
-                    product.url(),
+                    product.display_url(),
                     product.env_key(),
                 )));
             }
