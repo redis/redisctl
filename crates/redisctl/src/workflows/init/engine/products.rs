@@ -65,11 +65,22 @@ pub(crate) const SPECS: [ProductSpec; 3] = [
 
 /// What the caller asked for: one product endpoint (and its id, where the product
 /// has one), straight from the flags.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProductRequest {
     pub key: ProductKey,
     pub url: String,
     pub id: Option<String>,
+}
+
+// Manual, because `{:?}` reaches logs and the endpoint can carry userinfo.
+impl std::fmt::Debug for ProductRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProductRequest")
+            .field("key", &self.key)
+            .field("url", &super::util::display_url(&self.url))
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 /// A product the run works with: inputs resolved, key found or left as the
@@ -84,12 +95,12 @@ pub struct WiredProduct {
 }
 
 // Manual, because the resolved key is a real credential and `{:?}` must never
-// carry it.
+// carry it - nor any userinfo in the endpoint.
 impl std::fmt::Debug for WiredProduct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WiredProduct")
             .field("label", &self.spec.label)
-            .field("url", &self.url)
+            .field("url", &self.display_url())
             .field("id", &self.id)
             .field("key", &"<redacted>")
             .field("ready", &self.ready)
@@ -102,10 +113,10 @@ impl WiredProduct {
         self.spec.label
     }
 
-    /// The endpoint with any `user:pass@` userinfo masked, for terminal output and
-    /// the committed skill file.
-    pub fn masked_url(&self) -> String {
-        super::util::mask_url(&self.url)
+    /// The endpoint without any userinfo, for terminal output, logs and the
+    /// committed skill file. Only the API calls use the endpoint as given.
+    pub fn display_url(&self) -> String {
+        super::util::display_url(&self.url)
     }
 
     pub fn env_key(&self) -> &'static str {
@@ -174,7 +185,7 @@ async fn api(
     // Only a URL with an authority has a path that cannot hold the userinfo.
     let pathname = match reqwest::Url::parse(url) {
         Ok(u) if !u.cannot_be_a_base() => u.path().to_string(),
-        _ => super::util::mask_url(url),
+        _ => super::util::REDACTED_ENDPOINT.to_string(),
     };
     let mut request = match method {
         "POST" => client.post(url),
@@ -653,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn masked_url_hides_userinfo() {
+    fn display_url_hides_userinfo() {
         let dir = tempfile::tempdir().unwrap();
         let requests = vec![ProductRequest {
             key: ProductKey::LangCache,
@@ -661,8 +672,33 @@ mod tests {
             id: Some("c1".into()),
         }];
         let wired = wire(dir.path(), &requests, None, false, &|_| None).unwrap();
-        assert!(!wired[0].masked_url().contains("s3cret"));
-        assert!(wired[0].masked_url().contains("l.example"));
+        assert_eq!(wired[0].display_url(), "https://l.example");
+        // The API calls still get the endpoint as given.
+        assert_eq!(wired[0].url, "https://user:s3cret@l.example");
+    }
+
+    #[test]
+    fn debug_output_never_shows_endpoint_userinfo() {
+        let request = ProductRequest {
+            key: ProductKey::LangCache,
+            url: "https://user:s3cret@l.example".into(),
+            id: Some("c1".into()),
+        };
+        let traced = format!("{request:?}");
+        assert!(traced.contains("l.example"), "{traced}");
+        assert!(
+            !traced.contains("s3cret") && !traced.contains("user"),
+            "{traced}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let wired = wire(dir.path(), &[request], None, false, &|_| None).unwrap();
+        let traced = format!("{:?}", wired[0]);
+        assert!(traced.contains("l.example"), "{traced}");
+        assert!(
+            !traced.contains("s3cret") && !traced.contains("user:"),
+            "{traced}"
+        );
     }
 
     #[test]
