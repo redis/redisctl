@@ -101,6 +101,32 @@ pub(crate) enum InstallAction {
 }
 
 impl InstallAction {
+    fn respect_package_opt_out(self, skip: bool) -> Self {
+        if !skip {
+            return self;
+        }
+        match self {
+            InstallAction::Command {
+                cmd, args, label, ..
+            } => InstallAction::Report(Change::new(
+                label,
+                Status::Skipped,
+                format!(
+                    "--no-install-client is set. To install manually, run `{cmd} {}`",
+                    args.join(" ")
+                ),
+            )),
+            InstallAction::Append { package, .. } => InstallAction::Report(Change::new(
+                "requirements.txt",
+                Status::Skipped,
+                format!(
+                    "--no-install-client is set. Add `{package}` manually, then run `pip install -r requirements.txt`"
+                ),
+            )),
+            action => action,
+        }
+    }
+
     pub(crate) fn preview(&self) -> Change {
         match self {
             InstallAction::Report(change) => change.clone(),
@@ -262,8 +288,8 @@ fn local_bin_cli() -> bool {
     std::env::home_dir().is_some_and(|home| which::which(home.join(".local/bin/redis-cli")).is_ok())
 }
 
-pub(crate) fn plan_client_install(cwd: &Path, project: &Project) -> InstallAction {
-    decide_client(cwd, project, &has_bin)
+pub(crate) fn plan_client_install(cwd: &Path, project: &Project, skip: bool) -> InstallAction {
+    decide_client(cwd, project, &has_bin).respect_package_opt_out(skip)
 }
 
 /// Plan one install command, whichever package manager owns the manifest. The
@@ -486,8 +512,9 @@ pub(crate) fn plan_product_install(
     cwd: &Path,
     project: &Project,
     product: &crate::workflows::init::engine::products::WiredProduct,
+    skip: bool,
 ) -> InstallAction {
-    decide_product(cwd, project, product, &has_bin)
+    decide_product(cwd, project, product, &has_bin).respect_package_opt_out(skip)
 }
 
 fn decide_product(

@@ -492,6 +492,7 @@ mod tests {
             name: None,
             agents: Vec::new(),
             defaults: false,
+            no_install_client: false,
             no_install_cli: false,
             install_cli: false,
             skills_repo: None,

@@ -203,6 +203,7 @@ async fn run_inner(
         complete: args.complete,
         api_key: args.api_key.clone(),
         no_example: args.no_example,
+        no_install_client: args.no_install_client,
         agents: requested_agents(&args.agents),
         // The installer runs a remote script: a terminal run asks, anything that
         // cannot answer gets the command unless --install-cli says yes up front. CI
@@ -604,10 +605,15 @@ async fn run_inner(
                 bold(&format!("{env_key}=\"{}\"", engine::SECRET_PLACEHOLDER)),
             );
         }
+        let complete_command = if args.no_install_client {
+            "redisctl init --complete --no-install-client"
+        } else {
+            "redisctl init --complete"
+        };
         println!(
             "  {}. Run {} to validate the full setup.",
             step + 1,
-            bold("redisctl init --complete")
+            bold(complete_command)
         );
         println!(
             "\n  {} Do not paste service keys into chat or source code.\n",

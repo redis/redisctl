@@ -92,6 +92,10 @@ pub struct InitArgs {
     #[arg(long)]
     pub defaults: bool,
 
+    /// Skip installing the Redis client and product SDK packages
+    #[arg(long)]
+    pub no_install_client: bool,
+
     /// Skip installing redis-cli when it is missing
     #[arg(long = "no-install-cli")]
     pub no_install_cli: bool,
@@ -154,6 +158,7 @@ impl std::fmt::Debug for InitArgs {
             .field("name", &self.name)
             .field("agents", &self.agents)
             .field("defaults", &self.defaults)
+            .field("no_install_client", &self.no_install_client)
             .field("no_install_cli", &self.no_install_cli)
             .field("install_cli", &self.install_cli)
             .field("skills_repo", &self.skills_repo)
@@ -179,6 +184,7 @@ mod tests {
             name: Some("db".into()),
             agents: vec![AgentArg::Claude],
             defaults: false,
+            no_install_client: false,
             no_install_cli: false,
             install_cli: false,
             skills_repo: None,

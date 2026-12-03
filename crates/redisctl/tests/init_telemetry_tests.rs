@@ -83,10 +83,17 @@ async fn the_first_run_only_prints_the_notice_and_later_runs_send_one_event() {
     assert!(server.received_requests().await.unwrap().is_empty());
     let device_id = std::fs::read_to_string(home.path().join(".cache/redisctl/id")).unwrap();
 
-    run_init(&project, &home, &repo, &endpoint, Some(&server), &[])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains(NOTICE).not());
+    run_init(
+        &project,
+        &home,
+        &repo,
+        &endpoint,
+        Some(&server),
+        &["--no-install-client"],
+    )
+    .assert()
+    .success()
+    .stderr(predicate::str::contains(NOTICE).not());
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -102,6 +109,7 @@ async fn the_first_run_only_prints_the_notice_and_later_runs_send_one_event() {
     assert_eq!(props["url_provided"], true);
     assert_eq!(props["name_provided"], true);
     assert_eq!(props["interactive"], false);
+    assert_eq!(props["no_install_client"], true);
     // Values never travel: not the URL, the password, the name, or any path.
     let raw = String::from_utf8_lossy(&requests[0].body);
     assert!(!raw.contains("s3cret"), "{raw}");

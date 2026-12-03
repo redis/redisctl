@@ -563,6 +563,7 @@ fn the_installer_is_fetched_https_only_and_pinned() {
             .args([
                 "init",
                 "--install-cli",
+                "--no-install-client",
                 "--url",
                 "redis://127.0.0.1:9",
                 "--agent",
