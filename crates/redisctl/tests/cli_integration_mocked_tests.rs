@@ -1108,7 +1108,10 @@ insecure = true
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/cluster"))
-            .respond_with(ResponseTemplate::new(cluster_status).set_body_json(json!({})))
+            .respond_with(
+                ResponseTemplate::new(cluster_status)
+                    .set_body_json(json!({"error": "upstream-detail-must-not-leak"})),
+            )
             .mount(server)
             .await;
     }
@@ -1120,7 +1123,10 @@ insecure = true
         .stdout(predicate::str::contains("healthy"))
         .stdout(predicate::str::contains("broken").not())
         .stderr(predicate::str::contains("profile 'broken'"))
-        .stderr(predicate::str::contains("cluster info"));
+        .stderr(predicate::str::contains("cluster info"))
+        .stderr(predicate::str::contains("(server error)"))
+        .stderr(predicate::str::contains("upstream-detail-must-not-leak").not())
+        .stderr(predicate::str::contains(broken.uri()).not());
 }
 
 #[tokio::test]
