@@ -206,7 +206,20 @@ System service lifecycle -- list, inspect, start, stop, restart, and status chec
 
 ## Database Toolset (147 tools)
 
-Direct Redis database operations. Requires `--database-url` connection. Select with `--tools database` or target specific sub-modules.
+Direct Redis database operations. Select with `--tools database` or target specific sub-modules.
+
+The legacy backend rejects an explicit per-call `url` unless the operator
+enables URL overrides. When enabled, the per-call `url` takes precedence over
+all other target settings. See [Per-call Redis URLs](configuration.md#per-call-redis-urls).
+
+Without a per-call `url`, the legacy backend uses the per-call `profile` if
+supplied, then the startup URL (`--database-url` or `REDIS_URL`). If neither is
+set, it uses the first profile selected at startup. With no profile selected at
+startup, it uses the configured default database profile, or the first database
+profile by name if no default is set.
+
+The `redis-mcp` pilot uses a fixed startup target and omits per-call `url` and
+`profile` inputs.
 
 ### `database:server` (14 tools)
 
