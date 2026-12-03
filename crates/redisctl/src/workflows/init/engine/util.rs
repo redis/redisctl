@@ -3,6 +3,31 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Shown in place of an endpoint that does not parse as a URL with a host.
+pub const REDACTED_ENDPOINT: &str = "<redacted endpoint>";
+
+/// An endpoint as it may be displayed: parsed, with all userinfo removed. Input
+/// that does not parse as a URL with a host is replaced by [`REDACTED_ENDPOINT`],
+/// since nothing reliable can be said about which part of it is a credential.
+pub fn display_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return REDACTED_ENDPOINT.to_string();
+    };
+    if parsed.cannot_be_a_base()
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.set_username("").is_err()
+        || parsed.set_password(None).is_err()
+    {
+        return REDACTED_ENDPOINT.to_string();
+    }
+    let shown = parsed.to_string();
+    // The parser adds a root path; keep the endpoint as the user wrote it.
+    match shown.strip_suffix('/') {
+        Some(trimmed) if parsed.path() == "/" && !url.ends_with('/') => trimmed.to_string(),
+        _ => shown,
+    }
+}
+
 /// Mask the password in URL-shaped text - deliberately broader than valid redis://
 /// URLs, because rejected input gets echoed in error messages. The mask runs to the
 /// last `@`, the one URL parsers split userinfo on.
@@ -119,6 +144,36 @@ pub fn read_if(dir: &Path, rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_url_removes_all_userinfo() {
+        for (input, shown) in [
+            ("https://user:s3cret@l.example", "https://l.example"),
+            ("https://user:s3cret@l.example/v1/", "https://l.example/v1/"),
+            (
+                "https://:s3cret@l.example:8443/x",
+                "https://l.example:8443/x",
+            ),
+            ("https://tok3n@l.example", "https://l.example"),
+            ("https://u:a@b@s3cret@l.example", "https://l.example"),
+            ("https://u:s3cret%40x@l.example", "https://l.example"),
+            ("https://l.example", "https://l.example"),
+        ] {
+            assert_eq!(display_url(input), shown, "{input}");
+        }
+    }
+
+    #[test]
+    fn display_url_redacts_what_does_not_parse() {
+        for input in [
+            "https://default:s3cret@host:abc/health",
+            "default:s3cret@host:6379/health",
+            "s3cret",
+            "",
+        ] {
+            assert_eq!(display_url(input), REDACTED_ENDPOINT, "{input}");
+        }
+    }
 
     #[test]
     fn mask_url_hides_the_password() {
