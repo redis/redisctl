@@ -208,6 +208,7 @@ impl CloudTier {
 pub struct Plan {
     pub project: Project,
     pub agents: Vec<Agent>,
+    pub agents_defaulted_to_all: bool,
     name: Option<String>,
     cloud: Option<CloudFacts>,
     database: Option<docker::DatabaseAction>,
@@ -394,10 +395,12 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
         None => None,
     };
     let project = project::detect(&options.cwd);
-    let agents = project::resolve_agents(
-        options.agents.as_deref(),
-        &project::detect_agents(&options.cwd),
-    );
+    let mut detected = project.marked_agents();
+    if detected.is_empty() && options.agents.is_none() {
+        detected = project::detect_agents(&options.cwd);
+    }
+    let agents_defaulted_to_all = options.agents.is_none() && detected.is_empty();
+    let agents = project::resolve_agents(options.agents.as_deref(), &detected);
     if agents.contains(&Agent::Claude) {
         project_skill::refuse_link_parents(&options.cwd)?;
     }
@@ -511,6 +514,7 @@ pub fn plan(options: &Options) -> Result<Plan, InitError> {
     Ok(Plan {
         project,
         agents,
+        agents_defaulted_to_all,
         name: options.name.clone(),
         cloud: options.cloud.clone(),
         database,

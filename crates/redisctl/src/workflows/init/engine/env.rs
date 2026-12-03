@@ -251,7 +251,7 @@ pub(crate) fn plan_env_set(
 }
 
 /// Like [`plan_env_set`], but with explicit consent to supersede: a different
-/// existing value is replaced in place and the note names the old one (masked).
+/// existing value is replaced in place and omitted from the report.
 /// Used only when the user explicitly chose a database source.
 pub(crate) fn plan_env_replace(
     dir: &Path,
@@ -267,7 +267,7 @@ pub(crate) fn plan_env_replace(
                 rel: rel.to_string(),
                 content: replace_value(&content, key, &assignment),
                 status: Status::Updated,
-                note: format!("{key} replaced (was {})", mask_url(&old)),
+                note: format!("{key} replaced"),
             })
         }
         _ => plan_env_set(dir, rel, key, value),
@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn env_replace_swaps_the_value_and_masks_the_old_one_in_the_note() {
+    fn env_replace_swaps_the_value_without_reporting_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join(".env"),
@@ -586,8 +586,7 @@ mod tests {
             content.contains("A=1") && content.contains("B=2"),
             "{content}"
         );
-        assert!(note.contains("redis://old:****@h:1"), "{note}");
-        assert!(!note.contains("secret"), "{note}");
+        assert_eq!(note, "REDIS_URL replaced");
     }
 
     #[test]

@@ -426,8 +426,7 @@ fn ask_paste() -> Result<DatabaseChoice, RedisCtlError> {
     Ok(DatabaseChoice::Url(engine::extract_url(&pasted)?))
 }
 
-/// Detection preselects, it does not decide: having Cursor installed is not consent
-/// to write .cursor/mcp.json into this repo.
+/// In the wizard, detection preselects agents and the user confirms the selection.
 fn ask_agents(detected: &[engine::Agent]) -> Result<Vec<engine::Agent>, RedisCtlError> {
     const PROMPT: &str = AGENTS_PROMPT;
     let labels: Vec<&str> = engine::KNOWN_AGENTS.iter().map(|a| a.label()).collect();

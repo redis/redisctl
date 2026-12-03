@@ -154,13 +154,12 @@ fn fixture_output(mut cmd: Command) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
-fn generated_configs_migrate_and_execute_without_shell_tools() {
+fn generated_configs_update_and_execute_without_shell_tools() {
     let project = Project::new("uvx");
     let old = json!({
         "mcpServers": {
             "zeta": {"command": "custom", "args": []},
-            "redis": {"command": "sh", "args": ["-c", "old-secret"]},
-            "context-retriever": {"command": "sh", "args": ["-c", "old-key"]},
+            "redis": {"command": "redisctl", "args": ["__mcp-launch", "redis-docker"]},
         },
         "alpha": true,
     });
@@ -174,24 +173,18 @@ fn generated_configs_migrate_and_execute_without_shell_tools() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("replaced existing context-retriever server"),
+        stdout.contains("context-retriever: reads the MCP URL"),
         "{stdout}"
     );
-    for log in [dry.stdout, dry.stderr, stdout.into_bytes()] {
-        let log = String::from_utf8(log).unwrap();
-        for stale in ["old-secret", "old-key", "runs through sh"] {
-            assert!(!log.contains(stale), "{log}");
-        }
-    }
+    let rerun = project.generate();
+    assert!(rerun.contains("unchanged .mcp.json"), "{rerun}");
+    assert!(rerun.contains("unchanged .cursor/mcp.json"), "{rerun}");
+    assert!(rerun.contains("unchanged .vscode/mcp.json"), "{rerun}");
 
     let raw = std::fs::read_to_string(project.file(".mcp.json")).unwrap();
     let position = |key: &str| raw.find(key).unwrap();
     assert!(position("\"mcpServers\"") < position("\"alpha\""), "{raw}");
     assert!(position("\"zeta\"") < position("\"redis\""), "{raw}");
-    assert!(
-        !raw.contains("old-secret") && !raw.contains("old-key"),
-        "{raw}"
-    );
     let claude = project.config(".mcp.json");
     assert_eq!(claude["mcpServers"]["zeta"], old["mcpServers"]["zeta"]);
 

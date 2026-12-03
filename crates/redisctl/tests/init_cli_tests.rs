@@ -112,6 +112,7 @@ fn the_header_says_when_no_agent_was_detected() {
     let output = redisctl()
         .current_dir(dir.path())
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .env("PATH", home.path().join("empty-bin"))
         .args([
             "init",
@@ -130,6 +131,63 @@ fn the_header_says_when_no_agent_was_detected() {
         .find(|l| l.contains("Agents"))
         .unwrap_or_else(|| panic!("no Agents row: {stdout}"));
     assert!(agents.contains("Codex (none detected, so all)"), "{agents}");
+}
+
+#[test]
+fn default_agents_prefer_project_markers_then_machine_detection() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".cursor")).unwrap();
+    std::fs::create_dir(home.path().join(".codex")).unwrap();
+    // AGENTS.md is shared by multiple agents and does not select one on its own.
+    std::fs::write(project.path().join("AGENTS.md"), "").unwrap();
+    let plan = |extra: &[&str]| {
+        let output = redisctl()
+            .current_dir(project.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", home.path().join("empty-bin"))
+            .args([
+                "init",
+                "--dry-run",
+                "--no-telemetry",
+                "--no-skills",
+                "--url",
+                "redis://localhost:6379",
+            ])
+            .args(extra)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+    let no_markers = plan(&[]);
+    assert!(
+        no_markers.contains("Agents    Cursor, Codex (detected)"),
+        "{no_markers}"
+    );
+
+    std::fs::write(project.path().join("CLAUDE.md"), "").unwrap();
+    std::fs::create_dir(project.path().join(".vscode")).unwrap();
+    for flags in [&[][..], &["--defaults"][..]] {
+        let detected = plan(flags);
+        assert!(
+            detected.contains("Agents    Claude Code, VS Code (detected)"),
+            "{detected}"
+        );
+        assert!(detected.contains(".vscode/mcp.json"), "{detected}");
+        assert!(!detected.contains(".cursor/mcp.json"), "{detected}");
+    }
+
+    let explicit = plan(&["--defaults", "--agent", "cursor"]);
+    assert!(
+        explicit.contains("Agents    Cursor   existing:"),
+        "{explicit}"
+    );
+    assert!(explicit.contains(".cursor/mcp.json"), "{explicit}");
+    assert!(!explicit.contains(".vscode/mcp.json"), "{explicit}");
 }
 
 #[test]
@@ -396,8 +454,6 @@ fn rerun_with_a_url_reports_env_unchanged() {
 #[test]
 fn an_explicit_url_replaces_a_different_existing_redis_url() {
     // Explicit beats implicit: --url is consent to supersede what .env carries.
-    // The note names the old value masked; only the implicit no-flags default
-    // keeps an existing REDIS_URL.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".env"),
@@ -414,9 +470,8 @@ fn an_explicit_url_replaces_a_different_existing_redis_url() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "REDIS_URL replaced (was redis://default:****@keep-me:1)",
-        ))
+        .stdout(predicate::str::contains("REDIS_URL replaced"))
+        .stdout(predicate::str::contains("keep-me:1").not())
         // Whole-output negative assertions need tokens no random tempdir name in the
         // Project line can contain.
         .stdout(predicate::str::contains("s3cret").not())

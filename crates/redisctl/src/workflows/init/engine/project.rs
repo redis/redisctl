@@ -68,6 +68,23 @@ pub struct Project {
     pub agent_markers: Vec<(&'static str, bool)>,
 }
 
+impl Project {
+    pub(super) fn marked_agents(&self) -> Vec<Agent> {
+        let has = |marker| self.agent_markers.contains(&(marker, true));
+        [
+            (
+                Agent::Claude,
+                has("CLAUDE.md") || has(".claude/") || has(".mcp.json"),
+            ),
+            (Agent::Cursor, has(".cursor/")),
+            (Agent::Vscode, has(".vscode/")),
+        ]
+        .into_iter()
+        .filter_map(|(agent, found)| found.then_some(agent))
+        .collect()
+    }
+}
+
 /// Lockfiles first, so the bare manifest cannot shadow the real package manager.
 const PACKAGE_MANAGERS: [(&str, &str); 6] = [
     ("bun.lockb", "bun"),
@@ -143,6 +160,7 @@ pub fn detect(dir: &Path) -> Project {
         (".claude/", exists(dir, ".claude")),
         (".mcp.json", exists(dir, ".mcp.json")),
         (".cursor/", exists(dir, ".cursor")),
+        (".vscode/", exists(dir, ".vscode")),
     ];
     Project {
         name,
@@ -295,6 +313,7 @@ mod tests {
                 (".claude/", false),
                 (".mcp.json", true),
                 (".cursor/", true),
+                (".vscode/", false),
             ]
         );
     }
