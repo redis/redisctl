@@ -31,9 +31,14 @@ async fn bundled_resource_index_matches_prompts_and_readable_markdown() {
         serde_json::from_str(result.contents[0].text.as_ref().unwrap()).unwrap();
     assert_eq!(index["schema_version"], 1);
     let skills = index["skills"].as_array().unwrap();
-    assert_eq!(skills.len(), 13);
+    assert_eq!(skills.len(), 14);
     assert!(skills.iter().any(|s| s["name"] == "expert-search"));
     assert!(skills.iter().any(|s| s["name"] == "redisctl-tour"));
+    assert!(
+        skills
+            .iter()
+            .any(|s| { s["name"] == "redisctl-tool-scoping" && s["source"] == "bundled" })
+    );
     let prompts = client.list_prompts().await;
     for skill in skills {
         let name = skill["name"].as_str().unwrap();
@@ -48,6 +53,93 @@ async fn bundled_resource_index_matches_prompts_and_readable_markdown() {
         let prompt_json = serde_json::to_string(&prompt).unwrap();
         assert!(prompt_json.contains("redisctl://skills"));
     }
+}
+
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn tool_scoping_example_matches_server_discovery() {
+    use serde_json::{Value, json};
+
+    let markdown = include_str!("../skills/redisctl-tool-scoping/SKILL.md");
+    let example = |fence| {
+        markdown
+            .split_once(fence)
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+    };
+    let policy: PolicyConfig = toml::from_str(example("```toml\n")).unwrap();
+    let launch: Value = serde_json::from_str(example("```json\n")).unwrap();
+    let entry = &launch["mcpServers"]["redisctl"];
+    assert_eq!(entry["command"], "/absolute/path/to/redisctl-mcp");
+    let args: Vec<String> = serde_json::from_value(entry["args"].clone()).unwrap();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let [
+        "--profile",
+        "local-redis",
+        "--tools",
+        specs,
+        "--policy",
+        path,
+    ] = args.as_slice()
+    else {
+        panic!("unexpected example launch arguments: {args:?}");
+    };
+    assert_eq!(*path, "/absolute/path/redisctl-key-inspection.toml");
+    assert!(markdown.contains(&format!("`{path}`")));
+    let specs: Vec<&str> = specs.split(',').collect();
+
+    let default_policy = PolicyConfig::synthesized_default();
+    assert_eq!(policy.deny, default_policy.deny);
+    let mut baseline = client(default_policy, &specs).await;
+    let before = baseline.list_tools().await;
+    assert!(before.iter().any(|tool| tool["name"] == "redis_keys"));
+
+    let mut scoped = client(policy, &specs).await;
+    let active_policy = scoped.call_tool_json("show_policy", json!({})).await;
+    assert_eq!(active_policy["global_tier"], "read-only");
+    assert_eq!(active_policy["source"], "skill-test");
+    let visibility = scoped
+        .call_tool_json("list_available_tools", json!({}))
+        .await;
+    assert_eq!(visibility["preset"], "all");
+    let database = &visibility["toolsets"]["database"];
+    let active = database["active"].as_array().unwrap();
+    assert!(active.contains(&json!("redis_set")));
+    assert!(!active.contains(&json!("redis_info")));
+    assert_eq!(database["hidden"], json!(["redis_keys"]));
+    assert_eq!(visibility["active_count"], json!(active.len()));
+    assert_eq!(visibility["total_count"], json!(active.len() + 1));
+
+    let resource = scoped.read_resource("redisctl://skills").await;
+    let index: Value = serde_json::from_str(resource.contents[0].text.as_deref().unwrap()).unwrap();
+    assert_eq!(index["enabled_toolsets"], json!(["database"]));
+    let after = scoped.list_tools().await;
+    let callable: HashSet<&str> = after
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let reported: HashSet<&str> = index["available_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool.as_str().unwrap())
+        .collect();
+    assert_eq!(callable, reported);
+    for name in [
+        "redis_scan",
+        "redis_get",
+        "show_policy",
+        "list_available_tools",
+    ] {
+        assert!(callable.contains(name), "{name} is missing");
+    }
+    for name in ["redis_keys", "redis_set", "redis_info"] {
+        assert!(!callable.contains(name), "{name} was unexpectedly exposed");
+    }
+    assert_eq!(before.len(), after.len() + 1);
 }
 
 #[tokio::test]
