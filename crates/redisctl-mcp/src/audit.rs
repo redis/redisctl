@@ -5,6 +5,8 @@
 //! `target: "audit"` so they can be routed to a dedicated JSON subscriber
 //! separate from application logs.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -19,6 +21,47 @@ use tower_mcp::{
 };
 
 use crate::policy::{ToolSafety, ToolsetKind, is_policy_denied_message};
+
+tokio::task_local! {
+    // Current inline tool dispatch, scoped to the audit middleware future.
+    static DATABASE_TARGET: Cell<Option<Cow<'static, str>>>;
+}
+
+#[cfg(feature = "database")]
+pub(crate) enum DatabaseTarget<'a> {
+    ConfiguredUrl,
+    Profile(&'a str),
+    Redacted,
+    ResolutionFailed,
+    #[cfg(feature = "database-mcp-pilot")]
+    Unresolved,
+}
+
+#[cfg(feature = "database")]
+pub(crate) fn record_database_target(target: DatabaseTarget<'_>) {
+    let _ = DATABASE_TARGET.try_with(|slot| {
+        let label = match target {
+            DatabaseTarget::ConfiguredUrl => Cow::Borrowed("configured_url"),
+            DatabaseTarget::Profile(name)
+                if name.len() <= 64
+                    && name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+            {
+                Cow::Owned(format!("profile:{name}"))
+            }
+            DatabaseTarget::Profile(_) | DatabaseTarget::Redacted => Cow::Borrowed("redacted"),
+            DatabaseTarget::ResolutionFailed => Cow::Borrowed("resolution_failed"),
+            #[cfg(feature = "database-mcp-pilot")]
+            DatabaseTarget::Unresolved => Cow::Borrowed("unresolved"),
+        };
+        slot.set(Some(label));
+    });
+}
 
 /// Audit logging level controlling which events are emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -129,36 +172,40 @@ where
     }
 
     fn call(&mut self, req: RouterRequest) -> Self::Future {
-        // Check if this is a tool call
+        if !self.config.enabled {
+            let mut inner = self.inner.clone();
+            return Box::pin(async move { inner.call(req).await });
+        }
+
         let tool_call_info = match &req.inner {
             McpRequest::CallTool(params) => {
-                let toolset = self
-                    .tool_toolset
-                    .get(&params.name)
-                    .map(|k| k.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                let args = if self.config.include_args {
-                    let redacted = redact_arguments(
+                let toolset = self.tool_toolset.get(&params.name).copied();
+                let args = self.config.include_args.then(|| {
+                    redact_arguments(
                         &params.name,
                         &params.arguments,
                         &self.config.redact_fields,
-                    );
-                    Some(redacted.to_string())
-                } else {
-                    None
-                };
+                        toolset == Some(ToolsetKind::Database),
+                    )
+                    .to_string()
+                });
 
-                let annotations = req.extensions.get::<ToolAnnotationsMap>();
-                let annotated_safety = annotations
-                    .map(|annotations| {
-                        ToolSafety::from_hints(
-                            annotations.is_read_only(&params.name),
-                            annotations.is_destructive(&params.name),
-                        )
-                    })
-                    .unwrap_or(ToolSafety::Destructive);
-                let safety = audit_safety(&params.name, &params.arguments, annotated_safety);
+                let safety = match self.config.level {
+                    AuditLevel::All | AuditLevel::Denied => ToolSafety::Destructive,
+                    AuditLevel::Writes | AuditLevel::Destructive => {
+                        let annotated_safety = req
+                            .extensions
+                            .get::<ToolAnnotationsMap>()
+                            .map(|annotations| {
+                                ToolSafety::from_hints(
+                                    annotations.is_read_only(&params.name),
+                                    annotations.is_destructive(&params.name),
+                                )
+                            })
+                            .unwrap_or(ToolSafety::Destructive);
+                        audit_safety(&params.name, &params.arguments, annotated_safety)
+                    }
+                };
 
                 Some((params.name.clone(), toolset, args, safety))
             }
@@ -171,7 +218,19 @@ where
         Box::pin(async move {
             if let Some((tool_name, toolset, args, safety)) = tool_call_info {
                 let start = Instant::now();
-                let response = inner.call(req).await?;
+                let database = toolset == Some(ToolsetKind::Database);
+                let (response, database_target) = if database {
+                    DATABASE_TARGET
+                        .scope(Cell::new(None), async {
+                            let response = inner.call(req).await;
+                            let target = DATABASE_TARGET.with(Cell::take);
+                            (response, target)
+                        })
+                        .await
+                } else {
+                    (inner.call(req).await, None)
+                };
+                let response = response?;
                 let duration_ms = start.elapsed().as_millis() as u64;
 
                 // Determine result status
@@ -190,26 +249,20 @@ where
 
                 // Check if we should log this event based on audit level
                 if should_log(config.level, event, safety) {
-                    if let Some(args) = args {
-                        tracing::info!(
-                            target: "audit",
-                            event,
-                            tool = %tool_name,
-                            toolset = %toolset,
-                            result = result_status,
-                            duration_ms,
-                            arguments = %args,
-                        );
-                    } else {
-                        tracing::info!(
-                            target: "audit",
-                            event,
-                            tool = %tool_name,
-                            toolset = %toolset,
-                            result = result_status,
-                            duration_ms,
-                        );
-                    }
+                    let database_target = database_target
+                        .as_deref()
+                        .or_else(|| (database && event == "tool_denied").then_some("unresolved"));
+                    let toolset = toolset.map_or_else(|| "unknown".to_string(), |k| k.to_string());
+                    tracing::info!(
+                        target: "audit",
+                        event,
+                        tool = %tool_name,
+                        toolset = %toolset,
+                        result = result_status,
+                        duration_ms,
+                        arguments = args.as_deref(),
+                        database_target,
+                    );
                 }
 
                 Ok(response)
@@ -362,6 +415,12 @@ fn is_sensitive_field(name: &str, redact_fields: &[String]) -> bool {
             .any(|field| normalize_field_name(field) == normalized)
 }
 
+pub(crate) fn is_redis_url_credential_key(key: &str) -> bool {
+    let normalized = normalize_field_name(key);
+    ALWAYS_REDACT_FIELDS.contains(&normalized.as_str())
+        || matches!(normalized.as_str(), "pass" | "user" | "username")
+}
+
 fn sanitize_redis_url(value: &str) -> String {
     let trimmed = value.trim();
     let lowercase = trimmed.to_ascii_lowercase();
@@ -397,12 +456,7 @@ fn sanitize_redis_url(value: &str) -> String {
     let query = parsed
         .query_pairs()
         .map(|(key, value)| {
-            let sensitive = is_sensitive_field(&key, &[])
-                || matches!(
-                    normalize_field_name(&key).as_str(),
-                    "pass" | "user" | "username"
-                );
-            if sensitive {
+            if is_redis_url_credential_key(&key) {
                 changed = true;
                 (key.into_owned(), "redacted".to_string())
             } else {
@@ -474,8 +528,16 @@ fn redact_arguments(
     tool_name: &str,
     value: &serde_json::Value,
     redact_fields: &[String],
+    database: bool,
 ) -> serde_json::Value {
-    let mut redacted = redact_value(value, redact_fields);
+    if database && !value.is_object() && !value.is_null() {
+        return redacted_marker();
+    }
+    let mut redacted = if database {
+        redact_value_inner(value, redact_fields, false, true)
+    } else {
+        redact_value(value, redact_fields)
+    };
     let Some(arguments) = redacted.as_object_mut() else {
         return if matches!(
             tool_name,
@@ -527,7 +589,7 @@ fn redact_arguments(
 /// `redact_fields` with `"[REDACTED]"`. Redis URL credentials are sanitized
 /// recursively even when their containing field has another name.
 pub fn redact_value(value: &serde_json::Value, redact_fields: &[String]) -> serde_json::Value {
-    redact_value_inner(value, redact_fields, false)
+    redact_value_inner(value, redact_fields, false, false)
 }
 
 /// Redact known credential fields before constructing model-visible responses.
@@ -539,21 +601,23 @@ pub(crate) fn redact_response_value(
     value: &serde_json::Value,
     redact_fields: &[String],
 ) -> serde_json::Value {
-    redact_value_inner(value, redact_fields, true)
+    redact_value_inner(value, redact_fields, true, false)
 }
 
 fn redact_value_inner(
     value: &serde_json::Value,
     redact_fields: &[String],
     preserve_unset: bool,
+    database_arguments: bool,
 ) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
             let redacted: serde_json::Map<String, serde_json::Value> = map
                 .iter()
                 .map(|(k, v)| {
-                    if is_sensitive_field(k, redact_fields)
-                        && !(preserve_unset && (v.is_null() || v.as_str() == Some("")))
+                    if (database_arguments && matches!(k.as_str(), "url" | "profile"))
+                        || (is_sensitive_field(k, redact_fields)
+                            && !(preserve_unset && (v.is_null() || v.as_str() == Some(""))))
                     {
                         (
                             k.clone(),
@@ -562,7 +626,7 @@ fn redact_value_inner(
                     } else {
                         (
                             k.clone(),
-                            redact_value_inner(v, redact_fields, preserve_unset),
+                            redact_value_inner(v, redact_fields, preserve_unset, false),
                         )
                     }
                 })
@@ -571,7 +635,7 @@ fn redact_value_inner(
         }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|v| redact_value_inner(v, redact_fields, preserve_unset))
+                .map(|v| redact_value_inner(v, redact_fields, preserve_unset, false))
                 .collect(),
         ),
         serde_json::Value::String(value) => serde_json::Value::String(sanitize_redis_url(value)),
@@ -660,26 +724,18 @@ mod tests {
         router.handle_notification(McpNotification::Initialized);
     }
 
-    async fn run_audited_tool(
-        tool: Tool,
-        level: AuditLevel,
-        include_args: bool,
-        calls: Vec<serde_json::Value>,
-    ) -> (Vec<RouterResponse>, String) {
-        let tool_name = tool.name.clone();
-        let mut router = McpRouter::new().tool(tool);
+    async fn audited_router(
+        mut router: McpRouter,
+        config: AuditConfig,
+        toolsets: Arc<HashMap<String, ToolsetKind>>,
+    ) -> InjectAnnotations<AuditService<McpRouter>> {
         initialize_router(&mut router).await;
         let annotations = router.tool_annotations_map();
-        let config = Arc::new(AuditConfig {
-            enabled: true,
-            level,
-            include_args,
-            ..Default::default()
-        });
-        let toolsets = Arc::new(HashMap::from([(tool_name.clone(), ToolsetKind::Database)]));
-        let audited = AuditLayer::new(config, toolsets).layer(router);
-        let mut service = InjectAnnotations::new(audited, annotations);
+        let audited = AuditLayer::new(Arc::new(config), toolsets).layer(router);
+        InjectAnnotations::new(audited, annotations)
+    }
 
+    async fn capture_audit<T>(calls: impl Future<Output = T>) -> (T, String) {
         let capture = LogCapture::default();
         let subscriber = tracing_subscriber::fmt()
             .json()
@@ -688,30 +744,57 @@ mod tests {
             .with_target(true)
             .with_writer(capture.clone())
             .finish();
+        let responses = calls.with_subscriber(subscriber).await;
+        (responses, capture.contents())
+    }
 
-        let responses = async move {
+    fn tool_request(id: i64, name: &str, arguments: serde_json::Value) -> RouterRequest {
+        RouterRequest::new(
+            RequestId::Number(id),
+            McpRequest::CallTool(CallToolParams {
+                name: name.to_string(),
+                arguments,
+                input_responses: None,
+                request_state: None,
+                meta: None,
+                task: None,
+            }),
+        )
+    }
+
+    async fn run_audited_tool(
+        tool: Tool,
+        level: AuditLevel,
+        include_args: bool,
+        calls: Vec<serde_json::Value>,
+    ) -> (Vec<RouterResponse>, String) {
+        let tool_name = tool.name.clone();
+        let kind = if tool_name == "update_enterprise_cluster_certificates" {
+            ToolsetKind::Enterprise
+        } else {
+            ToolsetKind::Database
+        };
+        let toolsets = Arc::new(HashMap::from([(tool_name.clone(), kind)]));
+        let mut service = audited_router(
+            McpRouter::new().tool(tool),
+            AuditConfig {
+                enabled: true,
+                level,
+                include_args,
+                ..Default::default()
+            },
+            toolsets,
+        )
+        .await;
+        capture_audit(async {
             let mut responses = Vec::with_capacity(calls.len());
             for (index, arguments) in calls.into_iter().enumerate() {
-                let request = RouterRequest {
-                    id: RequestId::Number(index as i64 + 1),
-                    inner: McpRequest::CallTool(CallToolParams {
-                        name: tool_name.clone(),
-                        arguments,
-                        input_responses: None,
-                        request_state: None,
-                        meta: None,
-                        task: None,
-                    }),
-                    extensions: Extensions::new(),
-                };
+                let request = tool_request(index as i64 + 1, &tool_name, arguments);
                 responses.push(Service::call(&mut service, request).await.unwrap());
             }
             responses
-        }
-        .with_subscriber(subscriber)
-        .await;
-
-        (responses, capture.contents())
+        })
+        .await
     }
 
     fn audit_records(logs: &str) -> Vec<serde_json::Value> {
@@ -721,73 +804,399 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "database-mcp-pilot")]
-    #[tokio::test]
-    async fn composed_pilot_retains_database_audit_mapping_and_redacts_credentials() {
-        use crate::{CredentialSource, DatabaseBackend, McpServerBuilder, PolicyConfig};
+    #[cfg(feature = "database")]
+    fn legacy_audit_state(configured_url: bool, allow_override: bool) -> Arc<crate::AppState> {
+        use redisctl_core::{Config, DeploymentType, Profile, ProfileCredentials};
 
-        for deny in [false, true] {
-            let mut policy = PolicyConfig::default();
-            if deny {
-                policy.deny.push("redis_get".to_string());
-            }
-            let (mut router, toolsets) = McpServerBuilder::new(
-                CredentialSource::Profiles(Vec::new()),
-                policy,
-                "pilot-audit-test",
-            )
-            .with_database_backend(DatabaseBackend::RedisMcp)
-            .with_database_url(Some(
-                "redis://default:target-secret@127.0.0.1:1".to_string(),
+        let mut config = Config {
+            default_database: Some("cache-east".to_string()),
+            ..Default::default()
+        };
+        for name in ["cache-east", "cache-west", "unsafe/profile-secret"] {
+            config.set_profile(
+                name.to_string(),
+                Profile {
+                    deployment_type: DeploymentType::Database,
+                    credentials: ProfileCredentials::Database {
+                        // Invalid IPv6 authority fails parsing before any connection.
+                        host: "[".to_string(),
+                        port: 6379,
+                        username: "fixture".to_string(),
+                        password: Some("credential-marker".to_string()),
+                        tls: false,
+                        database: 0,
+                    },
+                    files_api_key: None,
+                    tags: Vec::new(),
+                },
+            );
+        }
+        config.set_profile(
+            "unusable-cache".to_string(),
+            Profile {
+                deployment_type: DeploymentType::Database,
+                credentials: ProfileCredentials::Cloud {
+                    api_key: "fixture".to_string(),
+                    api_secret: "fixture".to_string(),
+                    api_url: String::new(),
+                },
+                files_api_key: None,
+                tags: Vec::new(),
+            },
+        );
+        let policy = crate::Policy::new(
+            toml::from_str(&format!(
+                "[database]\nallow_url_override = {allow_override}"
             ))
-            .with_tool_specs(["database"])
-            .unwrap()
-            .with_database_pilot_timeout(std::time::Duration::from_millis(100))
-            .build()
-            .unwrap()
-            .into_parts();
-            assert_eq!(toolsets.get("redis_get"), Some(&ToolsetKind::Database));
-            initialize_router(&mut router).await;
-            let annotations = router.tool_annotations_map();
-            let config = Arc::new(AuditConfig {
+            .unwrap(),
+            HashMap::from([
+                ("redis_ping".to_string(), ToolsetKind::Database),
+                ("redis_alias_list".to_string(), ToolsetKind::Database),
+            ]),
+            "legacy-audit-test".to_string(),
+        );
+        let mut state = crate::AppState::without_config_for_tests(Arc::new(policy))
+            .with_database_config_for_tests(config);
+        state.database_url = configured_url.then(|| "invalid startup-secret".to_string());
+        Arc::new(state)
+    }
+
+    #[cfg(feature = "database")]
+    #[tokio::test]
+    async fn legacy_audit_uses_selected_target_and_redacts_selectors() {
+        use crate::tools::redis::ping;
+
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::legacy_audit_uses_selected_target_and_redacts_selectors",
+        )
+        .await
+        {
+            return;
+        }
+        for include_args in [false, true] {
+            let (_, logs) = run_audited_tool(
+                ping(legacy_audit_state(true, false)),
+                AuditLevel::All,
+                include_args,
+                vec![
+                    json!({}),
+                    json!({"profile": "cache-west"}),
+                    json!({"profile": "unsafe/profile-secret"}),
+                    json!({"profile": "missing-secret"}),
+                    json!({"profile": "unusable-cache"}),
+                    json!({"url": "redis://127.0.0.1:0/override-endpoint-marker", "profile": "cache-west"}),
+                    json!({"url": {"malformed-url-secret": true}, "profile": ["malformed-profile-secret"]}),
+                ],
+            )
+            .await;
+            let records = audit_records(&logs);
+            let expected = [
+                ("tool_error", Some("configured_url")),
+                ("tool_error", Some("profile:cache-west")),
+                ("tool_error", Some("redacted")),
+                ("tool_error", Some("resolution_failed")),
+                ("tool_error", Some("resolution_failed")),
+                ("tool_denied", Some("unresolved")),
+                ("tool_error", None),
+            ];
+            assert_eq!(records.len(), expected.len(), "{logs}");
+            for (record, (event, target)) in records.iter().zip(expected) {
+                let fields = &record["fields"];
+                assert_eq!(fields["event"], event, "{logs}");
+                assert_eq!(fields["database_target"].as_str(), target, "{logs}");
+                assert_eq!(fields.get("arguments").is_some(), include_args, "{logs}");
+            }
+            if include_args {
+                for record in &records[5..] {
+                    let args: serde_json::Value =
+                        serde_json::from_str(record["fields"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args, json!({"profile": "[REDACTED]", "url": "[REDACTED]"}));
+                }
+            }
+            for private in [
+                "startup-secret",
+                "profile-secret",
+                "credential-marker",
+                "missing-secret",
+                "unusable-cache",
+                "override-endpoint-marker",
+                "malformed-url-secret",
+            ] {
+                assert!(
+                    records
+                        .iter()
+                        .all(|record| !record.to_string().contains(private)),
+                    "{logs}"
+                );
+            }
+        }
+
+        let (_, logs) = run_audited_tool(
+            ping(legacy_audit_state(false, true)),
+            AuditLevel::All,
+            true,
+            vec![
+                json!({}),
+                json!({"url": "malformed-override-marker", "profile": "cache-west"}),
+                json!({"url": "redis://fixture-user:fixture-pass@127.0.0.1:0/fixture-db", "profile": "cache-west"}),
+                json!({"url": "unix://fixture-socket/tmp/unused?%70ass=fixture-unix-pass"}),
+            ],
+        )
+        .await;
+        let records = audit_records(&logs);
+        let expected = [
+            ("tool_error", "profile:cache-east"),
+            ("tool_error", "resolution_failed"),
+            ("tool_denied", "unresolved"),
+            ("tool_denied", "unresolved"),
+        ];
+        assert_eq!(records.len(), expected.len(), "{logs}");
+        for (record, (event, target)) in records.iter().zip(expected) {
+            assert_eq!(record["fields"]["event"], event, "{logs}");
+            assert_eq!(record["fields"]["database_target"], target, "{logs}");
+        }
+        for marker in [
+            "malformed-override-marker",
+            "fixture-user",
+            "fixture-pass",
+            "127.0.0.1:0",
+            "fixture-socket",
+            "fixture-unix-pass",
+        ] {
+            assert!(!logs.contains(marker), "{logs}");
+        }
+    }
+
+    #[cfg(feature = "database")]
+    #[tokio::test]
+    async fn audit_targets_are_isolated_across_interleaved_calls() {
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::audit_targets_are_isolated_across_interleaved_calls",
+        )
+        .await
+        {
+            return;
+        }
+        let state = legacy_audit_state(false, false);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let tool = ToolBuilder::new("redis_ping")
+            .description("audit isolation fixture")
+            .read_only()
+            .handler(move |args: serde_json::Value| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                async move {
+                    crate::tools::redis::resolve_redis_url(None, args["profile"].as_str(), &state)
+                        .unwrap();
+                    barrier.wait().await;
+                    Ok(CallToolResult::text("ok"))
+                }
+            })
+            .build();
+        let toolsets = Arc::new(HashMap::from([
+            ("redis_ping".to_string(), ToolsetKind::Database),
+            ("redis_alias_list".to_string(), ToolsetKind::Database),
+        ]));
+        let mut service = audited_router(
+            McpRouter::new()
+                .tool(tool)
+                .tool(crate::tools::redis::alias_list(legacy_audit_state(
+                    false, false,
+                ))),
+            AuditConfig {
                 enabled: true,
                 include_args: true,
                 ..Default::default()
-            });
-            let audited = AuditLayer::new(config, toolsets).layer(router);
-            let mut service = InjectAnnotations::new(audited, annotations);
-            let capture = LogCapture::default();
-            let subscriber = tracing_subscriber::fmt()
-                .json()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(capture.clone())
-                .finish();
-            let request = RouterRequest::new(
-                RequestId::Number(1),
-                McpRequest::CallTool(CallToolParams {
-                    name: "redis_get".to_string(),
-                    arguments: json!({"key":"redis://default:argument-secret@localhost/0"}),
-                    input_responses: None,
-                    request_state: None,
-                    meta: None,
-                    task: None,
-                }),
-            );
-            Service::call(&mut service, request)
-                .with_subscriber(subscriber)
+            },
+            toolsets,
+        )
+        .await;
+        let (_, logs) = capture_audit(async {
+            let east = service.call(tool_request(1, "redis_ping", json!({"tag": "east"})));
+            let west = service.call(tool_request(
+                2,
+                "redis_ping",
+                json!({"tag": "west", "profile": "cache-west"}),
+            ));
+            let (east, west) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(east, west)
+            })
+            .await
+            .expect("both handlers must reach the barrier");
+            east.unwrap();
+            west.unwrap();
+            service
+                .call(tool_request(
+                    3,
+                    "redis_alias_list",
+                    json!({"profile": false}),
+                ))
                 .await
                 .unwrap();
-            let logs = capture.contents();
-            assert!(!logs.contains("target-secret"));
-            assert!(!logs.contains("argument-secret"));
+        })
+        .await;
+        let records = audit_records(&logs);
+        assert_eq!(records.len(), 3, "{logs}");
+        for record in &records[..2] {
+            let fields = &record["fields"];
+            let args: serde_json::Value =
+                serde_json::from_str(fields["arguments"].as_str().unwrap()).unwrap();
+            let expected = match args["tag"].as_str() {
+                Some("east") => "profile:cache-east",
+                Some("west") => "profile:cache-west",
+                _ => panic!("missing call tag: {logs}"),
+            };
+            assert_eq!(fields["database_target"], expected, "{logs}");
+        }
+        assert_eq!(records[2]["fields"]["event"], "tool_error", "{logs}");
+        assert!(
+            records[2]["fields"].get("database_target").is_none(),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_and_filtered_audit_emit_no_records() {
+        for enabled in [false, true] {
+            let tool = ToolBuilder::new("audit_fixture")
+                .description("audit filter fixture")
+                .read_only()
+                .handler(|_: serde_json::Value| async { Ok(CallToolResult::text("ok")) })
+                .build();
+            let mut service = audited_router(
+                McpRouter::new().tool(tool),
+                AuditConfig {
+                    enabled,
+                    level: if enabled {
+                        AuditLevel::Writes
+                    } else {
+                        AuditLevel::All
+                    },
+                    include_args: true,
+                    ..Default::default()
+                },
+                Arc::new(HashMap::from([(
+                    "audit_fixture".to_string(),
+                    ToolsetKind::Database,
+                )])),
+            )
+            .await;
+            let (_, logs) = capture_audit(async {
+                service
+                    .call(tool_request(1, "audit_fixture", json!({})))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert!(audit_records(&logs).is_empty(), "{logs}");
+        }
+    }
+
+    #[cfg(feature = "database-mcp-pilot")]
+    #[tokio::test]
+    async fn composed_pilot_denial_is_unresolved() {
+        use crate::{CredentialSource, DatabaseBackend, McpServerBuilder, PolicyConfig};
+
+        let mut policy = PolicyConfig::default();
+        policy.deny.push("redis_get".to_string());
+        let (router, toolsets) = McpServerBuilder::new(
+            CredentialSource::Profiles(Vec::new()),
+            policy,
+            "pilot-audit-test",
+        )
+        .with_database_backend(DatabaseBackend::RedisMcp)
+        .with_database_url(Some(
+            "redis://default:target-secret@127.0.0.1:1".to_string(),
+        ))
+        .with_tool_specs(["database"])
+        .unwrap()
+        .build()
+        .unwrap()
+        .into_parts();
+        assert_eq!(toolsets.get("redis_get"), Some(&ToolsetKind::Database));
+        let mut service = audited_router(
+            router,
+            AuditConfig {
+                enabled: true,
+                include_args: true,
+                ..Default::default()
+            },
+            toolsets,
+        )
+        .await;
+        let (_, logs) = capture_audit(async {
+            Service::call(
+                &mut service,
+                tool_request(1, "redis_get", json!({"key": "fixture"})),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+
+        let records = audit_records(&logs);
+        assert_eq!(records.len(), 1, "{logs}");
+        let fields = &records[0]["fields"];
+        assert_eq!(fields["toolset"], "database");
+        assert_eq!(fields["event"], "tool_denied");
+        assert_eq!(fields["database_target"], "unresolved");
+        assert!(!logs.contains("target-secret"), "{logs}");
+    }
+
+    #[cfg(feature = "database-mcp-pilot")]
+    #[tokio::test]
+    async fn pilot_executor_records_its_fixed_target_after_authorization() {
+        if crate::AppState::rerun_with_fixture_credentials(
+            "audit::tests::pilot_executor_records_its_fixed_target_after_authorization",
+        )
+        .await
+        {
+            return;
+        }
+        for (profile, visible, expected) in [
+            (false, true, "configured_url"),
+            (true, true, "profile:second"),
+            (true, false, "unresolved"),
+        ] {
+            let toolsets = Arc::new(HashMap::from([(
+                "redis_get".to_string(),
+                ToolsetKind::Database,
+            )]));
+            let router = crate::database_pilot::offline_audit_router(profile, visible, &toolsets);
+            let mut service = audited_router(
+                router,
+                AuditConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                toolsets,
+            )
+            .await;
+            let (_, logs) = capture_audit(async {
+                Service::call(
+                    &mut service,
+                    tool_request(1, "redis_get", json!({"key": "fixture"})),
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+
             let records = audit_records(&logs);
             assert_eq!(records.len(), 1, "{logs}");
-            assert_eq!(records[0]["fields"]["toolset"], "database");
-            assert_eq!(
-                records[0]["fields"]["event"],
-                if deny { "tool_denied" } else { "tool_error" }
-            );
+            let fields = &records[0]["fields"];
+            assert_eq!(fields["event"], "tool_error");
+            assert_eq!(fields["database_target"], expected);
+            assert!(fields.get("arguments").is_none());
+            for secret in [
+                "fake-secret",
+                "target-secret",
+                "127.0.0.1",
+                "invalid-test-transport",
+            ] {
+                assert!(!logs.contains(secret), "{logs}");
+            }
         }
     }
 
@@ -1027,6 +1436,7 @@ redact_fields = ["password", "token"]
                 "url": "redis://default:marker-url@localhost"
             }),
             &[],
+            true,
         );
         assert_eq!(raw["command"], "AUTH");
         assert_eq!(raw["args"], json!(["[REDACTED]", "[REDACTED]"]));
@@ -1042,7 +1452,7 @@ redact_fields = ["password", "token"]
                 json!({"commands": [{"args": ["MIGRATE", "host", "6379", "key", "0", "5000", "AUTH2", "marker-user", "marker-password"]}]}),
             ),
         ] {
-            let redacted = redact_arguments(tool, &command, &[]);
+            let redacted = redact_arguments(tool, &command, &[], true);
             assert!(!redacted.to_string().contains("marker"));
             assert_ne!(redacted["commands"][0]["args"][0], "[REDACTED]");
             assert!(
@@ -1062,6 +1472,7 @@ redact_fields = ["password", "token"]
             "redis_command",
             &json!({"command": "AUTH", "args": "marker-raw"}),
             &[],
+            true,
         );
         assert_eq!(raw["args"], "[REDACTED]");
         assert!(!raw.to_string().contains("marker-raw"));
@@ -1077,6 +1488,7 @@ redact_fields = ["password", "token"]
                     ]
                 }),
                 &[],
+                true,
             );
             let serialized = redacted.to_string();
             for marker in ["marker-one", "marker-two", "marker-three"] {
@@ -1085,7 +1497,7 @@ redact_fields = ["password", "token"]
         }
 
         assert_eq!(
-            redact_arguments("redis_command", &json!("marker-top-level"), &[]),
+            redact_arguments("redis_command", &json!("marker-top-level"), &[], true),
             "[REDACTED]"
         );
     }
@@ -1238,6 +1650,7 @@ redact_fields = ["password", "token"]
         .unwrap();
         assert_eq!(arguments["key"], "[REDACTED]");
         assert_eq!(arguments["certificate"], "marker-public-certificate");
+        assert!(records[0]["fields"].get("database_target").is_none());
     }
 
     #[tokio::test]
@@ -1265,6 +1678,7 @@ redact_fields = ["password", "token"]
         assert_eq!(records.len(), 1, "{logs}");
         assert_eq!(records[0]["fields"]["event"], "tool_denied");
         assert_eq!(records[0]["fields"]["result"], "denied");
+        assert_eq!(records[0]["fields"]["database_target"], "unresolved");
     }
 
     #[cfg(feature = "database")]

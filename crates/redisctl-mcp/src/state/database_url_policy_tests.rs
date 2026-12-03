@@ -6,10 +6,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, tcp::OwnedReadHalf};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
 use tower_mcp::{CallToolResult, Tool};
 
-use super::AppState;
+use super::{AppState, DATABASE_CACHE_CAPACITY};
 use crate::policy::{Policy, PolicyConfig, is_policy_denied_message};
 use crate::tools::redis;
 
@@ -58,36 +59,67 @@ async fn read_command(reader: &mut BufReader<OwnedReadHalf>) -> Option<Vec<Strin
     Some(command)
 }
 
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn serve_connection(
+    listener: &TcpListener,
+    expect_auth: bool,
+    mut disconnect_on_ping: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+) -> usize {
+    let (socket, _) = listener.accept().await.unwrap();
+    let (read, mut write) = socket.into_split();
+    let mut reader = BufReader::new(read);
+    let mut pings = 0;
+    let mut authenticated = false;
+    while let Some(command) = read_command(&mut reader).await {
+        let reply = match command[0].as_str() {
+            "AUTH" => {
+                assert!(expect_auth);
+                assert_eq!(&command[1..], ["fixture-user", "fixture-pass"]);
+                authenticated = true;
+                b"+OK\r\n".as_slice()
+            }
+            "CLIENT" => {
+                assert_eq!(command[1], "SETINFO");
+                b"+OK\r\n".as_slice()
+            }
+            "PING" => {
+                assert_eq!(authenticated, expect_auth);
+                pings += 1;
+                if let Some((seen, release)) = disconnect_on_ping.take() {
+                    seen.send(()).unwrap();
+                    release.await.unwrap();
+                    return pings;
+                }
+                b"+PONG\r\n".as_slice()
+            }
+            other => panic!("unexpected synthetic command: {other}"),
+        };
+        write.write_all(reply).await.unwrap();
+    }
+    pings
+}
+
 /// One connection only: supports redis-rs handshakes and records each PING.
-async fn loopback() -> (String, JoinHandle<usize>) {
+async fn loopback(expect_auth: bool) -> (String, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("redis://{}", listener.local_addr().unwrap());
     let handle = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (read, mut write) = socket.into_split();
-            let mut reader = BufReader::new(read);
-            let mut pings = 0;
-            while let Some(command) = read_command(&mut reader).await {
-                let reply = match command[0].as_str() {
-                    "CLIENT" => {
-                        assert_eq!(command[1], "SETINFO");
-                        b"+OK\r\n".as_slice()
-                    }
-                    "PING" => {
-                        pings += 1;
-                        b"+PONG\r\n".as_slice()
-                    }
-                    other => panic!("unexpected synthetic command: {other}"),
-                };
-                write.write_all(reply).await.unwrap();
-            }
-            pings
-        })
+        tokio::time::timeout(
+            FIXTURE_TIMEOUT,
+            serve_connection(&listener, expect_auth, None),
+        )
         .await
         .expect("synthetic connection must close")
     });
     (url, handle)
+}
+
+async fn finish_server<T>(server: JoinHandle<T>) -> T {
+    tokio::time::timeout(FIXTURE_TIMEOUT, server)
+        .await
+        .expect("synthetic server must finish")
+        .unwrap()
 }
 
 #[tokio::test]
@@ -106,7 +138,7 @@ async fn explicit_urls_are_denied_before_cache_access_or_network() {
         state.database_url = Some("invalid startup target".to_string());
         let state = Arc::new(state);
         // Any cache read (including a health check) would block this call.
-        let cache = state.clients.write().await;
+        let cache = state.database_connections.cached.write().await;
         for tool in [redis::ping(state.clone()), redis::alias_list(state.clone())] {
             for explicit_url in [&url, "", "malformed-url-password"] {
                 let result = call(
@@ -122,10 +154,10 @@ async fn explicit_urls_are_denied_before_cache_access_or_network() {
                 }
             }
         }
-        assert!(cache.database.is_empty());
+        assert!(cache.is_empty());
     }
     let state = Arc::new(state("tier = 'full'"));
-    let cache = state.clients.write().await;
+    let cache = state.database_connections.cached.write().await;
     let result = call(
         &redis::redis_command(state.clone()),
         json!({"command": "PING", "url": url}),
@@ -137,7 +169,13 @@ async fn explicit_urls_are_denied_before_cache_access_or_network() {
             .unwrap()
             .contains("url-password")
     );
-    assert!(cache.database.is_empty());
+    let preview = call(
+        &redis::redis_command(state.clone()),
+        json!({"command": "PING", "url": format!("redis://{}", listener.local_addr().unwrap()), "dry_run": true}),
+    )
+    .await;
+    assert!(!preview.is_error, "{preview:?}");
+    assert!(cache.is_empty());
     assert!(
         tokio::time::timeout(Duration::from_millis(20), listener.accept())
             .await
@@ -147,8 +185,101 @@ async fn explicit_urls_are_denied_before_cache_access_or_network() {
 }
 
 #[tokio::test]
+async fn opted_in_overrides_reject_credentials_and_malformed_urls_before_cache_or_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(state(
+        "tier = 'full'\n[database]\nallow_url_override = true",
+    ));
+    let cache = state.database_connections.cached.write().await;
+    let denied_urls = [
+        format!("redis://fixture-user:fixture-pass@{addr}/0"),
+        format!("rediss://fixture-user@{addr}/0#insecure"),
+        format!("redis://:fixture-pass@{addr}/0"),
+        format!("redis://{addr}/0?token=fixture-pass"),
+        "unix:///tmp/fixture-socket?%75ser=fixture-user".to_string(),
+        "redis+unix:///tmp/fixture-socket?db=1&%70ass=fixture-pass".to_string(),
+        "unix:///tmp/fixture-socket?pass=".to_string(),
+    ];
+    for (tool, args) in [
+        (redis::ping(state.clone()), json!({})),
+        (redis::alias_list(state.clone()), json!({})),
+        (
+            redis::redis_command(state.clone()),
+            json!({"command": "PING"}),
+        ),
+        (
+            redis::redis_command(state.clone()),
+            json!({"command": "PING", "dry_run": true}),
+        ),
+    ] {
+        for url in &denied_urls {
+            let mut input = args.clone();
+            input["url"] = json!(url);
+            input["profile"] = json!("fixture-profile");
+            let result = call(&tool, input).await;
+            assert!(
+                assert_policy_denial(&result)
+                    .contains("Per-call Redis URL credentials are forbidden")
+            );
+            let serialized = serde_json::to_string(&result).unwrap();
+            for marker in [
+                url.as_str(),
+                "fixture-user",
+                "fixture-pass",
+                "fixture-socket",
+                "fixture-profile",
+            ] {
+                assert!(!serialized.contains(marker), "{serialized}");
+            }
+        }
+    }
+    for url in [
+        "fixture-invalid".to_string(),
+        format!("redis://{addr}/fixture-invalid-db"),
+        format!("redis://{addr}/0?protocol=fixture-invalid-protocol"),
+        format!("rediss://{addr}/0#fixture-invalid-fragment"),
+    ] {
+        let result = call(&redis::ping(state.clone()), json!({"url": url})).await;
+        assert!(result.is_error);
+        let message = result.first_text().unwrap();
+        assert_eq!(
+            message.strip_prefix("Tool error: ").unwrap_or(message),
+            "Invalid per-call Redis URL"
+        );
+    }
+    assert!(cache.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "rejected selectors must not open a socket"
+    );
+}
+
+#[test]
+fn accepts_driver_urls_with_connection_options() {
+    let state = state("[database]\nallow_url_override = true");
+    let urls = [
+        "redis://127.0.0.1:1/2?protocol=resp3",
+        "rediss://[::1]:1/3?protocol=resp2#insecure",
+        #[cfg(unix)]
+        "unix:///tmp/fixture-socket?db=2&protocol=resp3",
+        #[cfg(unix)]
+        "redis+unix:///tmp/fixture-socket?db=3&protocol=resp2",
+    ];
+    for url in urls {
+        assert_eq!(
+            redis::resolve_redis_url(Some(url.to_string()), Some("ignored-profile"), &state)
+                .unwrap(),
+            url
+        );
+    }
+}
+
+#[tokio::test]
 async fn operator_opt_in_restores_url_precedence_for_both_macro_variants() {
-    let (url, server) = loopback().await;
+    let (url, server) = loopback(false).await;
     let mut state = state("[database]\nallow_url_override = true");
     state.database_url = Some("invalid startup target".to_string());
     let state = Arc::new(state);
@@ -156,33 +287,188 @@ async fn operator_opt_in_restores_url_precedence_for_both_macro_variants() {
         let result = call(&tool, json!({"url": url, "profile": "missing-profile"})).await;
         assert!(!result.is_error, "{result:?}");
     }
-    assert_eq!(state.clients.read().await.database.len(), 1);
-    assert!(state.clients.read().await.database.contains_key(&url));
+    {
+        let cache = state.database_connections.cached.read().await;
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].0, url);
+    }
     drop(state);
     // The second tool reuses the first connection, including its health check.
-    assert_eq!(server.await.unwrap(), 2);
+    assert_eq!(finish_server(server).await, 2);
+}
+
+#[tokio::test]
+async fn legacy_cache_evicts_oldest_insertion_under_concurrent_load() {
+    let (oldest_url, oldest_server) = loopback(false).await;
+    let state = Arc::new(state(""));
+    let mut active_connection =
+        tokio::time::timeout(FIXTURE_TIMEOUT, state.redis_connection_for_url(&oldest_url))
+            .await
+            .unwrap()
+            .unwrap();
+    let mut servers = Vec::new();
+    let mut connectors = JoinSet::new();
+    for _ in 0..DATABASE_CACHE_CAPACITY {
+        let (url, server) = loopback(false).await;
+        servers.push(server);
+        let state = state.clone();
+        connectors.spawn(async move {
+            state.redis_connection_for_url(&url).await.unwrap();
+            assert!(
+                state.database_connections.cached.read().await.len() <= DATABASE_CACHE_CAPACITY
+            );
+            url
+        });
+    }
+    tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        let mut inserted = Vec::new();
+        while let Some(result) = connectors.join_next().await {
+            inserted.push(result.unwrap());
+        }
+        {
+            let cache = state.database_connections.cached.read().await;
+            assert_eq!(cache.len(), 16);
+            assert!(!cache.iter().any(|(key, _)| key == &oldest_url));
+            assert!(
+                inserted
+                    .iter()
+                    .all(|url| cache.iter().any(|(key, _)| key == url))
+            );
+        }
+        assert_eq!(
+            ::redis::cmd("PING")
+                .query_async::<String>(&mut active_connection)
+                .await
+                .unwrap(),
+            "PONG"
+        );
+    })
+    .await
+    .expect("concurrent cache inserts and the evicted caller must finish");
+    assert!(state.database_connections.active.lock().unwrap().is_empty());
+    drop(active_connection);
+    drop(state);
+    assert_eq!(finish_server(oldest_server).await, 1);
+    for server in servers {
+        assert_eq!(finish_server(server).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn healthy_connections_accept_concurrent_health_checks() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let state = state("");
+    tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            while let Some(command) = read_command(&mut reader).await {
+                match command[0].as_str() {
+                    "CLIENT" => write.write_all(b"+OK\r\n").await.unwrap(),
+                    "PING" => {
+                        // Wait for both requests before replying to either.
+                        assert_eq!(read_command(&mut reader).await.unwrap(), ["PING"]);
+                        write.write_all(b"+PONG\r\n+PONG\r\n").await.unwrap();
+                        return;
+                    }
+                    other => panic!("unexpected command: {other}"),
+                }
+            }
+            panic!("connection closed before the health checks");
+        };
+        let check = async {
+            state.redis_connection_for_url(&url).await.unwrap();
+            let (first, second) = tokio::join!(
+                state.redis_connection_for_url(&url),
+                state.redis_connection_for_url(&url),
+            );
+            first.unwrap();
+            second.unwrap();
+        };
+        tokio::join!(serve, check);
+    })
+    .await
+    .expect("healthy same-target calls must proceed concurrently");
+}
+
+#[tokio::test]
+async fn same_target_retries_and_shares_replacement_while_other_targets_proceed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let (ping_seen, wait_for_ping) = oneshot::channel();
+    let (release_ping, hold_ping) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(FIXTURE_TIMEOUT, async {
+            // The first connection closes before the setup exchange can finish.
+            drop(listener.accept().await.unwrap());
+            let stale_pings =
+                serve_connection(&listener, false, Some((ping_seen, hold_ping))).await;
+            let replacement_pings = serve_connection(&listener, false, None).await;
+            (stale_pings, replacement_pings)
+        })
+        .await
+        .expect("stale and replacement connections must finish")
+    });
+    let (other_url, other_server) = loopback(false).await;
+    let state = state("");
+    tokio::time::timeout(FIXTURE_TIMEOUT, async {
+        assert!(state.redis_connection_for_url(&url).await.is_err());
+        assert!(state.database_connections.cached.read().await.is_empty());
+        assert!(state.database_connections.active.lock().unwrap().is_empty());
+        state.redis_connection_for_url(&url).await.unwrap();
+        let check_other_target = async {
+            wait_for_ping.await.unwrap();
+            state.redis_connection_for_url(&other_url).await.unwrap();
+            release_ping.send(()).unwrap();
+        };
+        let (first, second, ()) = tokio::join!(
+            state.redis_connection_for_url(&url),
+            state.redis_connection_for_url(&url),
+            check_other_target,
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(state.database_connections.cached.read().await.len(), 2);
+        assert!(state.database_connections.active.lock().unwrap().is_empty());
+    })
+    .await
+    .expect("other targets must proceed during the stale health check");
+    drop(state);
+    assert_eq!(finish_server(server).await, (1, 1));
+    assert_eq!(finish_server(other_server).await, 0);
 }
 
 #[tokio::test]
 async fn configured_targets_and_profiles_work_without_url_opt_in() {
+    if AppState::rerun_with_fixture_credentials(
+        "state::database_url_policy_tests::configured_targets_and_profiles_work_without_url_opt_in",
+    )
+    .await
+    {
+        return;
+    }
     for route in [
         "startup",
         "explicit-profile",
         "default-profile",
         "selected-profile",
     ] {
-        let (url, server) = loopback().await;
+        let (url, server) = loopback(true).await;
         let mut state = state("");
         let port = url.rsplit(':').next().unwrap();
         state.config = Some(
             toml::from_str(&format!(
-                "default_database = 'db'\n[profiles.db]\ndeployment_type = 'database'\nhost = '127.0.0.1'\nport = {port}\ntls = false"
+                "default_database = 'db'\n[profiles.db]\ndeployment_type = 'database'\nhost = '127.0.0.1'\nport = {port}\ntls = false\nusername = 'fixture-user'\npassword = 'fixture-pass'"
             ))
             .unwrap(),
         );
         let input = match route {
             "startup" => {
-                state.database_url = Some(url);
+                state.database_url = Some(format!(
+                    "redis://fixture-user:fixture-pass@127.0.0.1:{port}"
+                ));
                 json!({})
             }
             "explicit-profile" => {
@@ -201,14 +487,14 @@ async fn configured_targets_and_profiles_work_without_url_opt_in() {
         let result = call(&redis::ping(state.clone()), input).await;
         assert!(!result.is_error, "{route}: {result:?}");
         drop(state);
-        assert_eq!(server.await.unwrap(), 1);
+        assert_eq!(finish_server(server).await, 1);
     }
 }
 
 #[tokio::test]
 async fn url_opt_in_does_not_grant_tool_or_agent_policy_changes() {
     let state = Arc::new(state("[database]\nallow_url_override = true"));
-    let cache = state.clients.write().await;
+    let cache = state.database_connections.cached.write().await;
     let denied = call(
         &redis::set(state.clone()),
         json!({"url": "redis://url-user:url-password@127.0.0.1:1", "key": "k", "value": "v"}),
@@ -218,7 +504,7 @@ async fn url_opt_in_does_not_grant_tool_or_agent_policy_changes() {
         assert_policy_denial(&denied),
         "Redisctl policy denied: Tool 'redis_set' is not allowed by the active policy"
     );
-    assert!(cache.database.is_empty());
+    assert!(cache.is_empty());
     drop(cache);
 
     let state = Arc::new(super::AppState::without_config_for_tests(

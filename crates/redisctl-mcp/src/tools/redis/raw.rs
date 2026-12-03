@@ -53,6 +53,9 @@ pub fn redis_command(state: Arc<AppState>) -> Tool {
 
                 // Dry run: return preview
                 if input.dry_run {
+                    if let Some(url) = input.url.as_deref() {
+                        super::validate_per_call_redis_url(url)?;
+                    }
                     let preview = serde_json::json!({
                         "dry_run": true,
                         "command": command,

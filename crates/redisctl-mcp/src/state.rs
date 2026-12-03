@@ -5,7 +5,11 @@ mod database_url_policy_tests;
 
 #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
 use std::collections::HashMap;
+#[cfg(feature = "database")]
+use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(feature = "database")]
+use std::sync::{Mutex, PoisonError};
 
 #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
 use anyhow::Context;
@@ -17,10 +21,14 @@ use redis_enterprise::EnterpriseClient;
 #[cfg(any(feature = "cloud", feature = "enterprise"))]
 use redisctl_core::ClientResolver;
 use redisctl_core::Config;
+#[cfg(feature = "database")]
+use tokio::sync::Mutex as AsyncMutex;
 #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
 use tokio::sync::RwLock;
 
 use crate::policy::{Policy, SafetyTier, ToolSafety};
+#[cfg(feature = "database")]
+use crate::tools::redis::RedisConnection;
 
 #[cfg(any(feature = "cloud", feature = "enterprise"))]
 /// The Cloud API recognises the `redisctl/` prefix as a trusted client for some operations, so the
@@ -36,15 +44,88 @@ pub enum CredentialSource {
     Profiles(Vec<String>),
 }
 
-/// Cached API clients and connections (per-profile for multi-cluster support)
-#[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
+/// Cached API clients (per-profile for multi-cluster support)
+#[cfg(any(feature = "cloud", feature = "enterprise"))]
 pub(crate) struct CachedClients {
     #[cfg(feature = "cloud")]
     pub(crate) cloud: HashMap<String, CloudClient>,
     #[cfg(feature = "enterprise")]
     pub(crate) enterprise: HashMap<String, EnterpriseClient>,
-    #[cfg(feature = "database")]
-    pub(crate) database: HashMap<String, crate::tools::redis::RedisConnection>,
+}
+
+#[cfg(feature = "database")]
+const DATABASE_CACHE_CAPACITY: usize = 16;
+
+#[cfg(feature = "database")]
+#[derive(Default)]
+struct DatabaseConnections {
+    // Oldest insertion first.
+    cached: RwLock<VecDeque<(String, Arc<RedisConnection>)>>,
+    active: Mutex<HashMap<String, ActiveDatabaseTarget>>,
+}
+
+#[cfg(feature = "database")]
+#[derive(Default)]
+struct ActiveDatabaseTarget {
+    gate: Arc<AsyncMutex<()>>,
+    users: usize,
+}
+
+#[cfg(feature = "database")]
+struct DatabaseTargetLease<'a> {
+    connections: &'a DatabaseConnections,
+    url: &'a str,
+    gate: Arc<AsyncMutex<()>>,
+}
+
+#[cfg(feature = "database")]
+impl DatabaseConnections {
+    async fn snapshot(&self, url: &str) -> Option<Arc<RedisConnection>> {
+        self.cached
+            .read()
+            .await
+            .iter()
+            .find(|(key, _)| key == url)
+            .map(|(_, connection)| connection.clone())
+    }
+
+    async fn healthy(connection: &RedisConnection) -> Option<RedisConnection> {
+        let mut connection = connection.clone();
+        redis::cmd("PING")
+            .query_async::<String>(&mut connection)
+            .await
+            .ok()
+            .map(|_| connection)
+    }
+
+    fn lease<'a>(&'a self, url: &'a str) -> DatabaseTargetLease<'a> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = active.entry(url.to_owned()).or_default();
+        target.users += 1;
+        DatabaseTargetLease {
+            connections: self,
+            url,
+            gate: target.gate.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "database")]
+impl Drop for DatabaseTargetLease<'_> {
+    fn drop(&mut self) {
+        // The lease also releases its registration if a caller is cancelled.
+        let mut active = self
+            .connections
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(target) = active.get_mut(self.url) {
+            target.users -= 1;
+            if target.users == 0 {
+                active.remove(self.url);
+            }
+        }
+    }
 }
 
 /// Shared application state
@@ -64,8 +145,10 @@ pub struct AppState {
     /// Configured profiles (for multi-cluster support)
     profiles: Vec<String>,
     /// Cached API clients (keyed by profile name, "_default" for default)
-    #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
+    #[cfg(any(feature = "cloud", feature = "enterprise"))]
     clients: RwLock<CachedClients>,
+    #[cfg(feature = "database")]
+    database_connections: DatabaseConnections,
     /// Session-scoped command aliases (name → list of command arg arrays)
     #[cfg(feature = "database")]
     aliases: RwLock<HashMap<String, Vec<Vec<String>>>>,
@@ -95,15 +178,15 @@ impl AppState {
             client_name,
             config,
             profiles,
-            #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
+            #[cfg(any(feature = "cloud", feature = "enterprise"))]
             clients: RwLock::new(CachedClients {
                 #[cfg(feature = "cloud")]
                 cloud: HashMap::new(),
                 #[cfg(feature = "enterprise")]
                 enterprise: HashMap::new(),
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         })
@@ -120,18 +203,51 @@ impl AppState {
             client_name: None,
             config: None,
             profiles: Vec::new(),
-            #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
+            #[cfg(any(feature = "cloud", feature = "enterprise"))]
             clients: RwLock::new(CachedClients {
                 #[cfg(feature = "cloud")]
                 cloud: HashMap::new(),
                 #[cfg(feature = "enterprise")]
                 enterprise: HashMap::new(),
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         }
+    }
+
+    #[cfg(all(test, feature = "database"))]
+    pub(crate) fn with_database_config_for_tests(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    #[cfg(all(test, feature = "database"))]
+    pub(crate) async fn rerun_with_fixture_credentials(test: &str) -> bool {
+        // Profile resolution prefers process overrides to offline fixtures.
+        let overrides = ["REDIS_HOST", "REDIS_USERNAME", "REDIS_PASSWORD"];
+        if overrides
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+        {
+            return false;
+        }
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", test]).kill_on_drop(true);
+        for name in overrides {
+            child.env_remove(name);
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.output())
+            .await
+            .expect("isolated credential fixture must finish")
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        true
     }
 
     /// Return the credential source used to resolve platform clients.
@@ -284,6 +400,15 @@ impl AppState {
     /// If profile is `None`, uses the first configured profile or default from config
     #[cfg(feature = "database")]
     pub fn database_url_for_profile(&self, profile: Option<&str>) -> Result<String> {
+        self.resolve_database_profile_url(profile)
+            .map(|(url, _)| url)
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) fn resolve_database_profile_url(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<(String, &str)> {
         let config = self
             .config
             .as_ref()
@@ -297,9 +422,9 @@ impl AppState {
             .resolve_database_profile(profile_to_use.as_deref())
             .context("Failed to resolve database profile")?;
 
-        let profile_config = config
+        let (configured_name, profile_config) = config
             .profiles
-            .get(&resolved_name)
+            .get_key_value(&resolved_name)
             .with_context(|| format!("Profile '{}' not found", resolved_name))?;
 
         let (host, port, password, tls, username, database) = profile_config
@@ -324,41 +449,62 @@ impl AppState {
             String::new()
         };
 
-        Ok(format!("{}://{}{}:{}{}", scheme, auth, host, port, db_path))
+        Ok((
+            format!("{}://{}{}:{}{}", scheme, auth, host, port, db_path),
+            configured_name.as_str(),
+        ))
     }
 
     /// Get or create a cached Redis connection for a resolved URL.
     ///
     /// Connections are cached by URL. If a cached connection fails a PING
     /// health check, it is evicted and a fresh connection is created.
+    /// At capacity, insertion evicts the oldest cached connection.
     ///
     /// Returns a `RedisConnection` (standalone or cluster) based on the
     /// `cluster` flag in AppState.
     #[cfg(feature = "database")]
-    pub async fn redis_connection_for_url(
-        &self,
-        url: &str,
-    ) -> Result<crate::tools::redis::RedisConnection> {
-        use crate::tools::redis::RedisConnection;
-
-        // Check cache first
+    pub async fn redis_connection_for_url(&self, url: &str) -> Result<RedisConnection> {
+        let connections = &self.database_connections;
+        let snapshot = connections.snapshot(url).await;
+        if let Some(cached) = &snapshot
+            && let Some(healthy) = DatabaseConnections::healthy(cached).await
         {
-            let clients = self.clients.read().await;
-            if let Some(conn) = clients.database.get(url) {
-                // Quick health check -- if PING fails the connection is stale
-                let mut test_conn = conn.clone();
-                if redis::cmd("PING")
-                    .query_async::<String>(&mut test_conn)
-                    .await
-                    .is_ok()
-                {
-                    return Ok(conn.clone());
-                }
-                // Fall through to evict + reconnect
-            }
+            return Ok(healthy);
         }
 
-        // Create new connection (or reconnect after eviction)
+        // Only misses and reconnects share a per-target gate. Healthy callers
+        // can send PING concurrently over the multiplexed connection.
+        let lease = connections.lease(url);
+        let _target_guard = lease.gate.lock().await;
+        if let Some(current) = connections.snapshot(url).await {
+            // Another caller may have replaced a stale connection while this
+            // caller was waiting. Check that replacement before evicting it.
+            if snapshot
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &current))
+                && let Some(healthy) = DatabaseConnections::healthy(&current).await
+            {
+                return Ok(healthy);
+            }
+            connections
+                .cached
+                .write()
+                .await
+                .retain(|(key, _)| key != url);
+        }
+
+        let conn = self.connect_to_redis(url).await?;
+        let mut cached = connections.cached.write().await;
+        if cached.len() == DATABASE_CACHE_CAPACITY {
+            cached.pop_front();
+        }
+        cached.push_back((url.to_owned(), Arc::new(conn.clone())));
+        Ok(conn)
+    }
+
+    #[cfg(feature = "database")]
+    async fn connect_to_redis(&self, url: &str) -> Result<RedisConnection> {
         let conn = if self.cluster {
             let client = redis::cluster::ClusterClient::new(vec![url])
                 .context("Failed to create Redis cluster client")?;
@@ -395,12 +541,6 @@ impl AppState {
 
             RedisConnection::Standalone(standalone_conn)
         };
-
-        // Cache it
-        {
-            let mut clients = self.clients.write().await;
-            clients.database.insert(url.to_string(), conn.clone());
-        }
 
         Ok(conn)
     }
@@ -482,15 +622,15 @@ impl Clone for AppState {
             client_name: self.client_name.clone(),
             config: self.config.clone(),
             profiles: self.profiles.clone(),
-            #[cfg(any(feature = "cloud", feature = "enterprise", feature = "database"))]
+            #[cfg(any(feature = "cloud", feature = "enterprise"))]
             clients: RwLock::new(CachedClients {
                 #[cfg(feature = "cloud")]
                 cloud: HashMap::new(),
                 #[cfg(feature = "enterprise")]
                 enterprise: HashMap::new(),
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         }
@@ -587,9 +727,9 @@ impl AppState {
                 cloud,
                 #[cfg(feature = "enterprise")]
                 enterprise: HashMap::new(),
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         }
@@ -612,9 +752,9 @@ impl AppState {
                 #[cfg(feature = "cloud")]
                 cloud: HashMap::new(),
                 enterprise,
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         }
@@ -638,9 +778,9 @@ impl AppState {
             clients: RwLock::new(CachedClients {
                 cloud: cloud_map,
                 enterprise: enterprise_map,
-                #[cfg(feature = "database")]
-                database: HashMap::new(),
             }),
+            #[cfg(feature = "database")]
+            database_connections: DatabaseConnections::default(),
             #[cfg(feature = "database")]
             aliases: RwLock::new(HashMap::new()),
         }
