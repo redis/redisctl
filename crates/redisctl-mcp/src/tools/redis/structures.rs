@@ -1233,13 +1233,17 @@ database_tool!(write, lpop, "redis_lpop",
     {
         /// List key
         pub key: String,
-        /// Number of elements to pop (default: 1)
+        /// Number of elements to pop (default: 1, must be at least 1 when set)
         #[serde(default, deserialize_with = "serde_helpers::string_or_opt_u64::deserialize")]
         pub count: Option<u64>,
     } => |conn, input| {
         let mut cmd = redis::cmd("LPOP");
         cmd.arg(&input.key);
         if let Some(count) = input.count {
+            // LPOP with count 0 returns an empty array, reported as an empty list,
+            // even when the list still has elements.
+            super::require_positive_param("count", usize::try_from(count).unwrap_or(usize::MAX))
+                .map_err(tower_mcp::Error::tool)?;
             cmd.arg(count);
         }
 
@@ -1261,13 +1265,17 @@ database_tool!(write, rpop, "redis_rpop",
     {
         /// List key
         pub key: String,
-        /// Number of elements to pop (default: 1)
+        /// Number of elements to pop (default: 1, must be at least 1 when set)
         #[serde(default, deserialize_with = "serde_helpers::string_or_opt_u64::deserialize")]
         pub count: Option<u64>,
     } => |conn, input| {
         let mut cmd = redis::cmd("RPOP");
         cmd.arg(&input.key);
         if let Some(count) = input.count {
+            // RPOP with count 0 returns an empty array, reported as an empty list,
+            // even when the list still has elements.
+            super::require_positive_param("count", usize::try_from(count).unwrap_or(usize::MAX))
+                .map_err(tower_mcp::Error::tool)?;
             cmd.arg(count);
         }
 
