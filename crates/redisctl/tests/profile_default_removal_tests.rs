@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 const CONFIG: &str = r#"
 default_database = "victim"
-default_cloud = "cloud"
+default_cloud = "cloud.qa primary"
 default_enterprise = "enterprise"
 files_api_key = "synthetic-files-metadata"
 
@@ -28,7 +28,7 @@ port = 6380
 tls = false
 tags = ["retain"]
 
-[profiles.cloud]
+[profiles."cloud.qa primary"]
 deployment_type = "cloud"
 api_key = "synthetic-key"
 api_secret = "synthetic-secret"
@@ -39,10 +39,17 @@ url = "https://localhost:9443"
 username = "synthetic-user"
 password = "synthetic-password"
 
-[cloud_auth.cloud]
+[cloud_auth."cloud.qa primary"]
 okta_issuer = "https://example.invalid/oauth2/default"
 okta_client_id = "synthetic-client"
 sm_api_url = "https://example.invalid/api/v1"
+account_id = 123
+capi_key_name = "synthetic-key-name"
+
+[cloud_auth.cloud]
+okta_issuer = "${REDISCTL_TEST_REMOVAL_ISSUER:-https://other.invalid/oauth2/default}"
+okta_client_id = "other-client"
+sm_api_url = "https://other.invalid/api/v1"
 "#;
 
 fn fixture(directory: &TempDir, contents: &str) -> std::path::PathBuf {
@@ -148,7 +155,7 @@ fn cancelled_removal_preserves_original_file_bytes() {
     let path = fixture(&directory, CONFIG);
     for input in ["", "n\n", "no\n", "unexpected\n"] {
         command(&path)
-            .args(["profile", "remove", "victim"])
+            .args(["profile", "remove", "cloud.qa primary"])
             .write_stdin(input)
             .assert()
             .success()
@@ -158,29 +165,38 @@ fn cancelled_removal_preserves_original_file_bytes() {
 }
 
 #[test]
-fn cloud_and_enterprise_removal_still_clear_only_their_own_defaults() {
-    for deployment in ["cloud", "enterprise"] {
+fn cloud_and_enterprise_removal_clear_only_their_own_settings() {
+    for (name, deployment) in [("cloud.qa primary", "cloud"), ("enterprise", "enterprise")] {
         let directory = TempDir::new().unwrap();
         let path = fixture(&directory, CONFIG);
-        let expected = expected_removal(&path, deployment, Some(&format!("default_{deployment}")));
+        let mut expected = expected_removal(&path, name, Some(&format!("default_{deployment}")));
+        expected["cloud_auth"].as_object_mut().unwrap().remove(name);
         command(&path)
-            .args(["profile", "remove", deployment])
+            .args(["profile", "remove", name])
             .write_stdin("y\n")
             .assert()
             .success()
             .stdout(predicate::str::contains(format!(
                 "Default {deployment} profile cleared."
+            )))
+            .stdout(predicate::str::contains(format!(
+                "Profile '{name}' removed successfully."
             )));
         assert_eq!(config(&path), expected);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("${REDISCTL_TEST_REMOVAL_ISSUER:-https://other.invalid/oauth2/default}")
+        );
     }
 }
 
 #[test]
-fn missing_profile_removal_preserves_original_file_bytes() {
+fn missing_profile_removal_preserves_original_file_bytes_and_login_settings() {
     let directory = TempDir::new().unwrap();
     let path = fixture(&directory, CONFIG);
     command(&path)
-        .args(["profile", "remove", "missing"])
+        .args(["profile", "remove", "cloud"])
         .write_stdin("y\n")
         .assert()
         .code(3);

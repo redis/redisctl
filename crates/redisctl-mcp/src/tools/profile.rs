@@ -1050,6 +1050,14 @@ deployment_type = 'enterprise'
 url = 'https://enterprise.invalid:9443'
 username = 'admin'
 password = '${REDISCTL_MCP_DOCUMENT_ABSENT:-synthetic-enterprise-password}'
+[cloud_auth."cloud.old"]
+okta_issuer = 'https://removed.invalid/oauth2/default'
+okta_client_id = 'removed-client'
+sm_api_url = 'https://removed.invalid/api/v1'
+[cloud_auth.cloud]
+okta_issuer = '${REDISCTL_MCP_DOCUMENT_ABSENT:-https://retained.invalid/oauth2/default}'
+okta_client_id = 'retained-client'
+sm_api_url = 'https://retained.invalid/api/v1'
 "#;
 
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, ConfigDocument) {
@@ -1219,15 +1227,23 @@ password = '${REDISCTL_MCP_DOCUMENT_ABSENT:-synthetic-enterprise-password}'
     }
 
     #[test]
-    fn delete_profile_preserves_unrelated_profiles_and_references() {
+    fn delete_profile_removes_its_cloud_auth_and_preserves_unrelated_settings() {
         let (_directory, path, document) = fixture();
+        let retained_auth = document.config().cloud_auth["cloud"].clone();
         delete_profile_in_document(document, "cloud.old").unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("${REDISCTL_MCP_DOCUMENT_ABSENT:-synthetic-db-password}"));
         assert!(saved.contains("${REDISCTL_MCP_DOCUMENT_ABSENT:-enterprise.old}"));
+        assert!(
+            saved.contains(
+                "${REDISCTL_MCP_DOCUMENT_ABSENT:-https://retained.invalid/oauth2/default}"
+            )
+        );
         let config = Config::load_from_path(&path).unwrap();
         assert!(!config.profiles.contains_key("cloud.old"));
         assert!(config.default_cloud.is_none());
+        assert!(!config.cloud_auth.contains_key("cloud.old"));
+        assert_eq!(config.cloud_auth.get("cloud"), Some(&retained_auth));
     }
 
     #[test]
@@ -1248,7 +1264,7 @@ password = '${REDISCTL_MCP_DOCUMENT_ABSENT:-synthetic-enterprise-password}'
         assert!(
             set_default_in_document(document.clone(), "db.old", DeploymentType::Cloud).is_err()
         );
-        assert!(delete_profile_in_document(document, "missing").is_err());
+        assert!(delete_profile_in_document(document, "cloud").is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), SOURCE);
     }
 
