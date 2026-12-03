@@ -858,7 +858,10 @@ fn an_explicit_checkout_installs_skills_offline() {
     assert!(!dir.path().join("AGENTS.md").exists());
     assert!(!dir.path().join("CLAUDE.md").exists());
     let mcp = std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap();
-    assert!(mcp.contains("$REDIS_URL"), "{mcp}");
+    let config: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+    let redis = &config["mcpServers"]["redis"];
+    assert_eq!(redis["command"], "redisctl");
+    assert_eq!(redis["args"][0], "__mcp-launch");
     assert!(!mcp.contains("redis://"), "credential-free: {mcp}");
 }
 

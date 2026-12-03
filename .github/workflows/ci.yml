@@ -228,6 +228,10 @@ jobs:
       - name: Build binary
         run: cargo build --release --bin redisctl
 
+      - name: Test native MCP launcher
+        if: runner.os == 'Windows'
+        run: cargo test --release -p redisctl --test init_mcp_tests
+
   # Code coverage - only on main branch
   coverage:
     name: Code Coverage

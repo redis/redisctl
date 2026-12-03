@@ -388,8 +388,15 @@ fn load_config_for_prefix(config_file: Option<&str>) -> Option<Config> {
     }
 }
 
+fn main() -> Result<()> {
+    if let Some(status) = workflows::init::engine::launcher::dispatch() {
+        std::process::exit(status);
+    }
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_cli() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(cli::Cli::command).complete();
 
     let args: Vec<String> = std::env::args().collect();
