@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/redis/redisctl/compare/redisctl-v0.14.0...redisctl-v0.15.0) - 2026-12-04
+
+### Added
+
+- *(init)* allow skipping client and SDK package installs ([#1370](https://github.com/redis/redisctl/pull/1370))
+
+### Fixed
+
+- *(cloud)* stop reporting auth and server errors as 'not found' in get commands ([#1366](https://github.com/redis/redisctl/pull/1366))
+- *(enterprise)* report request errors in crdb-task actions and cluster get-policy ([#1367](https://github.com/redis/redisctl/pull/1367))
+- *(init)* warn when adding secrets to a readable .env ([#1369](https://github.com/redis/redisctl/pull/1369))
+- *(cli)* remove Cloud authentication settings with their profile ([#1375](https://github.com/redis/redisctl/pull/1375))
+- *(cli)* report request errors in enterprise alerts get ([#1365](https://github.com/redis/redisctl/pull/1365))
+- *(enterprise)* warn when a profile is left out of the license report ([#1363](https://github.com/redis/redisctl/pull/1363))
+- *(init)* mask userinfo in product endpoint URLs ([#1360](https://github.com/redis/redisctl/pull/1360))
+- *(cli)* classify typed API errors by HTTP status ([#1368](https://github.com/redis/redisctl/pull/1368))
+- *(cli)* restore standard JMESPath query functions ([#1333](https://github.com/redis/redisctl/pull/1333))
+- *(cli)* propagate enterprise session and cluster API failures ([#1323](https://github.com/redis/redisctl/pull/1323))
+- *(cloud)* warn when a subscription's databases cannot be fetched in database list ([#1322](https://github.com/redis/redisctl/pull/1322))
+- update locked dependencies for security advisories ([#1335](https://github.com/redis/redisctl/pull/1335))
+
 ## [0.14.0](https://github.com/redis/redisctl/compare/redisctl-v0.13.0...redisctl-v0.14.0) - 2026-11-09
 
 ### Added

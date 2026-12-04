@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/redis/redisctl/compare/redisctl-mcp-v0.14.0...redisctl-mcp-v0.15.0) - 2026-12-04
+
+### Added
+
+- *(mcp)* add JSON and Streams reference skills ([#1378](https://github.com/redis/redisctl/pull/1378))
+- *(mcp)* harden database target selection and audit events ([#1372](https://github.com/redis/redisctl/pull/1372))
+- *(mcp)* guide operators through tool scoping ([#1374](https://github.com/redis/redisctl/pull/1374))
+- *(mcp)* start Claude Code and Codex plugin compatibility spike ([#1203](https://github.com/redis/redisctl/pull/1203))
+- *(mcp)* add stream group, list, publish and vector search tools ([#1357](https://github.com/redis/redisctl/pull/1357))
+
+### Fixed
+
+- *(cli)* remove Cloud authentication settings with their profile ([#1375](https://github.com/redis/redisctl/pull/1375))
+- *(mcp)* reject redis_xadd calls that pass both maxlen and minid ([#1361](https://github.com/redis/redisctl/pull/1361))
+- *(mcp)* dedupe SCAN results in redis_hotkeys ([#1364](https://github.com/redis/redisctl/pull/1364))
+- *(mcp)* reject count 0 in lpop and rpop ([#1380](https://github.com/redis/redisctl/pull/1380))
+- *(mcp)* reject ttl=0 in redis_seed instead of deleting every seeded key ([#1359](https://github.com/redis/redisctl/pull/1359))
+- *(mcp)* explain TAG escaping in search queries ([#1353](https://github.com/redis/redisctl/pull/1353))
+- *(mcp)* clarify empty sorted-set page output ([#1354](https://github.com/redis/redisctl/pull/1354))
+- *(mcp)* reject sample_size 0 in redis_hotkeys instead of reporting no keys ([#1349](https://github.com/redis/redisctl/pull/1349))
+- *(mcp)* reject count 0 in redis_xrange and redis_slowlog instead of reporting no results ([#1348](https://github.com/redis/redisctl/pull/1348))
+- *(mcp)* accept the JSON type alias in SCAN ([#1340](https://github.com/redis/redisctl/pull/1340))
+- *(mcp)* report JSON array mutation no-ops ([#1339](https://github.com/redis/redisctl/pull/1339))
+- *(mcp)* explain JSON index schema choices after creation ([#1341](https://github.com/redis/redisctl/pull/1341))
+- *(mcp)* handle native RESP3 JSON increment replies ([#1336](https://github.com/redis/redisctl/pull/1336))
+- *(mcp)* dedupe SCAN results and flag truncated key listings ([#1325](https://github.com/redis/redisctl/pull/1325))
+- *(mcp)* explain memory fragmentation interpretation ([#1342](https://github.com/redis/redisctl/pull/1342))
+- *(mcp)* add a manual WRONGTYPE next action ([#1344](https://github.com/redis/redisctl/pull/1344))
+- *(mcp)* format FT.PROFILE results and profiles ([#1345](https://github.com/redis/redisctl/pull/1345))
+- *(mcp)* disable per-call URL overrides by default ([#1329](https://github.com/redis/redisctl/pull/1329))
+- *(mcp)* [**breaking**] remove unsupported alert acknowledgement tool ([#1330](https://github.com/redis/redisctl/pull/1330))
+
 ### Removed
 
 - [**breaking**] Remove `acknowledge_enterprise_alert`, whose Enterprise REST route does not exist. Refresh `tools/list` and remove calls to this tool from saved workflows. Use `list_alerts` to read current cluster alert states.
