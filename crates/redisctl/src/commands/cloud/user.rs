@@ -272,10 +272,13 @@ async fn get_user(
 ) -> CliResult<()> {
     let client = conn_mgr.create_cloud_client(profile_name).await?;
 
-    let response = client
-        .get_raw(&format!("/users/{}", user_id))
-        .await
-        .map_err(|_| anyhow::Error::msg(format!("User {} not found", user_id)))?;
+    let response = match client.get_raw(&format!("/users/{}", user_id)).await {
+        Ok(resp) => resp,
+        Err(e) if e.is_not_found() => {
+            return Err(anyhow::Error::msg(format!("User {} not found", user_id)).into());
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let data = if let Some(q) = query {
         apply_jmespath(&response, q)?
