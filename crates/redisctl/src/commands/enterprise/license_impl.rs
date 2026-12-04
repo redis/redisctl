@@ -136,17 +136,20 @@ pub async fn validate_license(
 
     // The validation endpoint might not exist, so we'll use the regular PUT with dry_run if available
     // Otherwise, we'll just try to parse and validate the license locally
-    let response = client
+    let response = match client
         .put::<_, Value>("/v1/license?dry_run=true", &json_data)
         .await
-        .or_else(|_| -> Result<Value, anyhow::Error> {
+    {
+        Ok(value) => value,
+        Err(e) if e.is_not_found() => {
             // If dry_run is not supported, just get current license and check format
-            Ok(serde_json::json!({
+            serde_json::json!({
                 "valid": json_data.get("license").is_some() || json_data.get("key").is_some(),
                 "message": "License format appears valid (server validation not available)"
-            }))
-        })
-        .context("Failed to validate license")?;
+            })
+        }
+        Err(e) => return Err(e).context("Failed to validate license"),
+    };
 
     let response = if let Some(q) = query {
         super::utils::apply_jmespath(&response, q)?
