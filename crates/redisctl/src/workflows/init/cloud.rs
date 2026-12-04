@@ -66,6 +66,7 @@ fn other(message: String) -> RedisCtlError {
     RedisCtlError::Other(message)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve(
     client: &CloudClient,
     cwd: &Path,
@@ -74,6 +75,7 @@ pub(crate) async fn resolve(
     profile: Option<&str>,
     dry: bool,
     defaults: bool,
+    failure_kind: &mut Option<&'static str>,
 ) -> Result<CloudOutcome, RedisCtlError> {
     let mut db_name = name.map(str::to_string).unwrap_or_else(|| {
         default_db_name(
@@ -110,6 +112,7 @@ pub(crate) async fn resolve(
         // databases, so it gets the same listing the non-interactive path does. A
         // dry run refuses here too, so it never plans what the real run refuses.
         if defaults || !std::io::stdin().is_terminal() {
+            *failure_kind = Some("name_required");
             return Err(other(listing(&inv)));
         }
         if dry {

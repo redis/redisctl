@@ -3,8 +3,8 @@
 //! take. The first run prints the notice and sends nothing. This module owns the
 //! transport - the device id, the opt-outs, the send timeout, and never letting a
 //! failure escape. The property list is a closed allowlist of booleans, counts and
-//! detector-owned vocabularies: paths, names, URLs and credentials structurally
-//! cannot land in it.
+//! vocabularies our own code owns: paths, names, URLs, credentials and error
+//! messages structurally cannot land in it.
 
 use std::time::Instant;
 
@@ -118,9 +118,12 @@ pub(crate) struct Properties {
     pub skills_installed_count: usize,
     pub products: Vec<&'static str>,
     pub products_pending: usize,
+    /// Set at the failure site when `error_code` alone is too coarse to tell causes apart.
+    pub failure_kind: Option<&'static str>,
     // Outcome, filled at finish.
     outcome: &'static str,
     failed_step: Option<&'static str>,
+    error_code: Option<&'static str>,
     exit_code: i32,
     duration_ms: u64,
     version: &'static str,
@@ -201,6 +204,7 @@ impl Telemetry {
         };
         self.props.outcome = outcome;
         self.props.failed_step = failed_step;
+        self.props.error_code = result.as_ref().err().map(|e| e.code());
         self.props.exit_code = result.as_ref().err().map(|e| e.exit_code()).unwrap_or(0);
         self.props.duration_ms = self.started.elapsed().as_millis() as u64;
         self.props.version = env!("CARGO_PKG_VERSION");
@@ -261,8 +265,10 @@ mod tests {
                 "defaults",
                 "dry_run",
                 "duration_ms",
+                "error_code",
                 "exit_code",
                 "failed_step",
+                "failure_kind",
                 "framework",
                 "interactive",
                 "iris",

@@ -513,10 +513,23 @@ fn is_auth_error(e: &redis::RedisError) -> bool {
         || matches!(e.code(), Some("NOAUTH") | Some("WRONGPASS"))
 }
 
+/// How rustls words a handshake or trust failure. redis 0.27 keeps the typed
+/// error private, so the text is all there is.
+const TLS_FAILURES: [&str; 7] = [
+    "invalid peer certificate",
+    "peer sent no certificates",
+    "received corrupt message",
+    "received unexpected",
+    "received fatal alert",
+    "peer is incompatible",
+    "peer misbehaved",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
+    /// The message, and a closed label for telemetry (see `connection_kind`).
     #[error("{0}")]
-    Connection(String),
+    Connection(String, &'static str),
     #[error("{operation} failed: {source}")]
     Command {
         operation: &'static str,
@@ -530,7 +543,7 @@ impl ValidationError {
     pub(crate) fn into_cli_error(self, url: &str) -> crate::error::RedisCtlError {
         use crate::error::{RedisCtlError, exit_code};
         let (code, exit) = match &self {
-            Self::Connection(_) => ("connection_error", exit_code::NETWORK),
+            Self::Connection(..) => ("connection_error", exit_code::NETWORK),
             Self::Command { source, .. } if is_auth_error(source) => {
                 ("authentication_failed", exit_code::AUTH)
             }
@@ -550,25 +563,50 @@ impl ValidationError {
 
     fn redis(operation: &'static str, source: redis::RedisError) -> Self {
         if source.is_io_error() || source.kind() == redis::ErrorKind::InvalidClientConfig {
-            Self::Connection(source.to_string())
+            let message = source.to_string();
+            let kind = if crate::workflows::init::dns::is_dns_error(&message) {
+                "dns"
+            } else if source.kind() == redis::ErrorKind::InvalidClientConfig {
+                "invalid_config"
+            } else if source.is_connection_refusal() {
+                "refused"
+            } else if source.is_timeout() {
+                "timeout"
+            } else if TLS_FAILURES.iter().any(|t| message.contains(t)) {
+                "tls"
+            } else {
+                "io"
+            };
+            Self::Connection(message, kind)
         } else {
             Self::Command { operation, source }
         }
     }
 
+    pub(crate) fn connection_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Connection(_, kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub fn summary(&self) -> &'static str {
         match self {
-            Self::Connection(_) => "could not talk to Redis at",
+            Self::Connection(..) => "could not talk to Redis at",
             _ => "Redis validation failed at",
         }
     }
 
     pub fn remedy(&self) -> &'static str {
         match self {
-            Self::Connection(message) if crate::workflows::init::dns::is_dns_error(message) => {
-                "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  macOS caches failed lookups; clear with: sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+            Self::Connection(message, _) if crate::workflows::init::dns::is_dns_error(message) => {
+                if cfg!(windows) {
+                    "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  Windows caches failed lookups; clear with: ipconfig /flushdns"
+                } else {
+                    "The endpoint's DNS record may still be propagating (new databases can take a minute) - wait a moment and re-run.\n  macOS caches failed lookups; clear with: sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+                }
             }
-            Self::Connection(_) => {
+            Self::Connection(..) => {
                 "If this URL is stale, remove REDIS_URL from .env and re-run, or pass --url."
             }
             Self::Command { source, .. } => match source.code() {
@@ -692,23 +730,66 @@ mod tests {
 
     #[test]
     fn validation_transport_remedies_preserve_dns_and_stale_url_guidance() {
-        for (kind, message, expected) in [
+        for (kind, message, expected, label) in [
             (
                 std::io::ErrorKind::Other,
                 "failed to lookup address",
                 "DNS record",
+                "dns",
             ),
             (
                 std::io::ErrorKind::ConnectionRefused,
                 "refused",
                 "URL is stale",
+                "refused",
             ),
-            (std::io::ErrorKind::TimedOut, "timed out", "URL is stale"),
+            (
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+                "URL is stale",
+                "timeout",
+            ),
+            (
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+                "URL is stale",
+                "io",
+            ),
         ] {
             let error =
                 ValidationError::redis("connect", std::io::Error::new(kind, message).into());
             assert!(error.remedy().contains(expected));
             assert_eq!(error.summary(), "could not talk to Redis at");
+            assert_eq!(error.connection_kind(), Some(label), "{message}");
+        }
+        for (message, label) in [
+            ("No address found for host", "dns"),
+            ("Redis URL did not parse", "invalid_config"),
+        ] {
+            let error = ValidationError::redis(
+                "connect",
+                redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, message)),
+            );
+            assert_eq!(error.connection_kind(), Some(label), "{message}");
+        }
+        // tokio-rustls hands the TLS layer's own error on inside an io::Error.
+        for tls in [
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            rustls::Error::NoCertificatesPresented,
+            rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
+            rustls::Error::InappropriateMessage {
+                expect_types: vec![rustls::ContentType::Handshake],
+                got_type: rustls::ContentType::Alert,
+            },
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered),
+            rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::IllegalMiddleboxChangeCipherSpec),
+        ] {
+            let message = tls.to_string();
+            let io = std::io::Error::new(std::io::ErrorKind::InvalidData, tls);
+            let error = ValidationError::redis("connect", io.into());
+            assert!(error.remedy().contains("URL is stale"), "{message}");
+            assert_eq!(error.connection_kind(), Some("tls"), "{message}");
         }
     }
 

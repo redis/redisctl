@@ -157,9 +157,11 @@ and keeps that command's exit codes.
 
 When a telemetry key is configured, the first run on a machine prints a notice and
 sends nothing. From the next run on, each run sends one anonymous usage event to
-Amplitude: which paths get used (flags as booleans, outcome, duration) - never paths,
-names, URLs, or credentials. The device id is a random UUID in
-`~/.cache/redisctl/id`: it links the runs from one machine and nothing else, and a
+Amplitude: which paths get used (flags as booleans, outcome, duration, and on a
+failure the step, exit code, error code and a fixed failure label such as `dns` or
+`refused`) - never paths, names, URLs, credentials, or error messages. The device
+id is a random UUID in `~/.cache/redisctl/id`: it links the runs from one machine
+and nothing else, and a
 machine that cannot save it sends nothing. Opt out with `--no-telemetry`,
 `REDISCTL_INIT_TELEMETRY=0`, or `DO_NOT_TRACK=1`. The Amplitude key is read from
 `REDISCTL_INIT_AMPLITUDE_KEY` at runtime, or from the build environment at compile
