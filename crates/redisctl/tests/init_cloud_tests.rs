@@ -90,7 +90,8 @@ async fn mount_both_tiers(server: &MockServer, endpoint: &str) {
         .await;
 }
 
-/// `redisctl --config-file <cfg> init --cloud <extra..>` in `dir`, offline-safe.
+/// `redisctl --config-file <cfg> init --cloud <extra..>` in `dir`, offline-safe,
+/// with `cfg` as the home directory.
 fn run_init_cloud(cfg: &TempDir, dir: &std::path::Path, repo: &TempDir, extra: &[&str]) -> Command {
     let mut cmd = Command::cargo_bin("redisctl").unwrap();
     for var in [
@@ -104,6 +105,8 @@ fn run_init_cloud(cfg: &TempDir, dir: &std::path::Path, repo: &TempDir, extra: &
         cmd.env_remove(var);
     }
     cmd.current_dir(dir)
+        .env("HOME", cfg.path())
+        .env("USERPROFILE", cfg.path())
         // Explicitly off: an ambient key must not make test runs send telemetry.
         .env("REDISCTL_INIT_AMPLITUDE_KEY", "")
         .env("REDISCTL_INIT_SKILLS_REPO", repo.path())
@@ -454,7 +457,6 @@ async fn piped_stdin_without_a_name_lists_both_tiers_and_refuses() {
             "REDISCTL_INIT_AMPLITUDE_URL",
             format!("{}/2/httpapi", amplitude.uri()),
         )
-        .env("HOME", cfg.path())
         .assert()
         .failure()
         .stderr(predicates::str::contains("essentials-db"))
@@ -564,7 +566,6 @@ async fn a_dry_run_reports_the_planned_database_to_telemetry() {
             "REDISCTL_INIT_AMPLITUDE_URL",
             format!("{}/2/httpapi", amplitude.uri()),
         )
-        .env("HOME", cfg.path())
         .assert()
         .success()
         .stdout(predicates::str::contains(
