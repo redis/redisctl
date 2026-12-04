@@ -356,6 +356,18 @@ fn a_dns_failure_gets_no_profile_tips() {
         .stderr(predicate::str::contains("redisctl profile").not());
 }
 
+#[test]
+fn an_unreachable_tls_url_is_a_connection_failure_not_a_crash() {
+    let project = Project::new();
+    project
+        .init()
+        .args(["--url", "rediss://default:s3cret@127.0.0.1:9"])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("could not talk to Redis at"))
+        .stderr(predicate::str::contains("panicked").not());
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unwritable_project_is_a_failure_naming_the_file_not_a_usage_error() {

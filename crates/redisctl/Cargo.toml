@@ -69,6 +69,7 @@ which = "7"
 uuid = { version = "1", features = ["v4"] }
 reqwest = { workspace = true }
 redis = { workspace = true }
+rustls = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 pager = "0.16"
