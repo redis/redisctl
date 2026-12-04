@@ -809,16 +809,17 @@ pub async fn test_acl(
         "command": command
     });
 
-    let result = client
-        .post_raw("/v1/redis_acls/test", test_data)
-        .await
-        .unwrap_or_else(|_| {
+    let result = match client.post_raw("/v1/redis_acls/test", test_data).await {
+        Ok(value) => value,
+        Err(e) if e.is_not_found() => {
             serde_json::json!({
                 "user_id": user_id,
                 "command": command,
                 "result": "Test endpoint not available"
             })
-        });
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let data = handle_output(result, output_format, query)?;
     print_formatted_output(data, output_format)?;
