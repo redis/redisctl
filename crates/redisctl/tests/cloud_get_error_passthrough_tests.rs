@@ -1,7 +1,6 @@
-//! `cloud subscription get` and `cloud database get` probe the flexible and
-//! fixed endpoints in turn. Only a 404 means "try the other kind": an auth
-//! failure or a server error must reach the user instead of being reported
-//! as a missing resource.
+//! `cloud subscription get`, `cloud database get`, and `cloud user get` must
+//! only report a missing resource on a 404: an auth failure, server error, or
+//! network error must reach the user instead of being reported as not found.
 
 use assert_cmd::Command;
 use serde_json::json;
@@ -152,4 +151,48 @@ async fn database_get_still_reports_not_found_when_both_kinds_404() {
         stderr.contains("Database 42:7 not found"),
         "stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn user_get_reports_auth_failure_not_missing_user() {
+    let temp_dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    write_cloud_profile(&temp_dir, &server.uri());
+    mount(&server, "/users/42", 401).await;
+
+    let stderr = stderr_of(&temp_dir, &["cloud", "user", "get", "42"]);
+
+    assert!(
+        !stderr.contains("User 42 not found"),
+        "a 401 must not be reported as a missing user: {stderr}"
+    );
+    assert!(stderr.contains("401"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn user_get_reports_server_error_not_missing_user() {
+    let temp_dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    write_cloud_profile(&temp_dir, &server.uri());
+    mount(&server, "/users/42", 500).await;
+
+    let stderr = stderr_of(&temp_dir, &["cloud", "user", "get", "42"]);
+
+    assert!(
+        !stderr.contains("User 42 not found"),
+        "a 500 must not be reported as a missing user: {stderr}"
+    );
+    assert!(stderr.contains("500"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn user_get_still_reports_not_found_on_404() {
+    let temp_dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    write_cloud_profile(&temp_dir, &server.uri());
+    mount(&server, "/users/42", 404).await;
+
+    let stderr = stderr_of(&temp_dir, &["cloud", "user", "get", "42"]);
+
+    assert!(stderr.contains("User 42 not found"), "stderr: {stderr}");
 }
