@@ -229,7 +229,8 @@ pub async fn update_cluster_policy(
         .await
     {
         Ok(result) => result,
-        Err(_) => client.put_raw("/v1/cluster/policies", policy_data).await?,
+        Err(e) if e.is_not_found() => client.put_raw("/v1/cluster/policies", policy_data).await?,
+        Err(e) => return Err(RedisCtlError::from(e)),
     };
 
     let data = handle_output(result, output_format, query)?;
