@@ -848,6 +848,14 @@ pub async fn verify_rack_awareness(
     Ok(())
 }
 
+/// Slot range a shard owns, used to pair a replica with its master.
+fn shard_slots(shard: &serde_json::Value) -> Option<&str> {
+    shard["assigned_slots"]
+        .as_str()
+        .or_else(|| shard["slots"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
 fn build_rack_awareness_report(
     nodes: &serde_json::Value,
     shards: &serde_json::Value,
@@ -911,7 +919,20 @@ fn build_rack_awareness_report(
             let master_node = parse_node_uid(&master["node_uid"]).unwrap_or(0);
             let master_rack = node_rack.get(&master_node).cloned().unwrap_or_default();
 
+            let master_slots = shard_slots(master);
+
             for replica in &replicas {
+                // Only compare a replica with the master that owns the same
+                // slot range; other shards' replicas are unrelated.
+                let replica_slots = shard_slots(replica);
+                let paired = match (master_slots, replica_slots) {
+                    (Some(m), Some(r)) => m == r,
+                    // No slot info: only unambiguous with a single master.
+                    _ => masters.len() == 1,
+                };
+                if !paired {
+                    continue;
+                }
                 let replica_node = parse_node_uid(&replica["node_uid"]).unwrap_or(0);
                 let replica_rack = node_rack.get(&replica_node).cloned().unwrap_or_default();
 
@@ -1231,4 +1252,46 @@ pub async fn update_ocsp_config(
     let data = handle_output(result_json, output_format, query)?;
     print_formatted_output(data, output_format)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod rack_awareness_tests {
+    use super::build_rack_awareness_report;
+    use serde_json::json;
+
+    #[test]
+    fn replicas_are_only_compared_with_their_own_master() {
+        let nodes = json!([
+            {"uid": 1, "rack_id": "a"},
+            {"uid": 2, "rack_id": "b"}
+        ]);
+        // Shard 1: master on rack a, replica on rack b (ok).
+        // Shard 2: master on rack b, replica on rack a (ok).
+        let shards = json!([
+            {"bdb_uid": 1, "role": "master", "node_uid": "1", "assigned_slots": "0-8191"},
+            {"bdb_uid": 1, "role": "slave", "node_uid": "2", "assigned_slots": "0-8191"},
+            {"bdb_uid": 1, "role": "master", "node_uid": "2", "assigned_slots": "8192-16383"},
+            {"bdb_uid": 1, "role": "slave", "node_uid": "1", "assigned_slots": "8192-16383"}
+        ]);
+        let report = build_rack_awareness_report(&nodes, &shards);
+        assert_eq!(report["violations"], 0);
+        assert_eq!(report["databases"][0]["status"], "OK");
+    }
+
+    #[test]
+    fn same_rack_pair_is_still_a_violation() {
+        let nodes = json!([
+            {"uid": 1, "rack_id": "a"},
+            {"uid": 2, "rack_id": "a"},
+            {"uid": 3, "rack_id": "b"}
+        ]);
+        let shards = json!([
+            {"bdb_uid": 1, "role": "master", "node_uid": "1", "assigned_slots": "0-8191"},
+            {"bdb_uid": 1, "role": "slave", "node_uid": "2", "assigned_slots": "0-8191"},
+            {"bdb_uid": 1, "role": "master", "node_uid": "3", "assigned_slots": "8192-16383"},
+            {"bdb_uid": 1, "role": "slave", "node_uid": "1", "assigned_slots": "8192-16383"}
+        ]);
+        let report = build_rack_awareness_report(&nodes, &shards);
+        assert_eq!(report["violations"], 1);
+    }
 }
