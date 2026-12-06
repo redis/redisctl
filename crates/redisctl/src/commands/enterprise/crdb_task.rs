@@ -108,13 +108,13 @@ impl CrdbTaskCommands {
             } => {
                 // Get all CRDB tasks
                 let mut response: serde_json::Value = client
-                    .get("/crdb_tasks")
+                    .get("/v1/crdb_tasks")
                     .await
                     .map_err(RedisCtlError::from)?;
 
                 // Apply filters if provided
                 if (status.is_some() || task_type.is_some() || crdb_uid.is_some())
-                    && let Some(tasks) = response["tasks"].as_array_mut()
+                    && let Some(tasks) = task_list_mut(&mut response)
                 {
                     tasks.retain(|task| {
                         let mut keep = true;
@@ -150,7 +150,7 @@ impl CrdbTaskCommands {
 
             CrdbTaskCommands::Get { task_id } => {
                 let response: serde_json::Value = client
-                    .get(&format!("/crdb_tasks/{}", task_id))
+                    .get(&format!("/v1/crdb_tasks/{}", task_id))
                     .await
                     .map_err(RedisCtlError::from)?;
 
@@ -164,7 +164,7 @@ impl CrdbTaskCommands {
 
             CrdbTaskCommands::Status { task_id } => {
                 let response: serde_json::Value = client
-                    .get(&format!("/crdb_tasks/{}", task_id))
+                    .get(&format!("/v1/crdb_tasks/{}", task_id))
                     .await
                     .map_err(RedisCtlError::from)?;
 
@@ -181,7 +181,7 @@ impl CrdbTaskCommands {
 
             CrdbTaskCommands::Progress { task_id } => {
                 let response: serde_json::Value = client
-                    .get(&format!("/crdb_tasks/{}", task_id))
+                    .get(&format!("/v1/crdb_tasks/{}", task_id))
                     .await
                     .map_err(RedisCtlError::from)?;
 
@@ -204,7 +204,7 @@ impl CrdbTaskCommands {
 
             CrdbTaskCommands::Logs { task_id } => {
                 let response: serde_json::Value = client
-                    .get(&format!("/crdb_tasks/{}", task_id))
+                    .get(&format!("/v1/crdb_tasks/{}", task_id))
                     .await
                     .map_err(RedisCtlError::from)?;
 
@@ -234,12 +234,12 @@ impl CrdbTaskCommands {
             } => {
                 // Get all CRDB tasks
                 let mut response: serde_json::Value = client
-                    .get("/crdb_tasks")
+                    .get("/v1/crdb_tasks")
                     .await
                     .map_err(RedisCtlError::from)?;
 
                 // Filter by CRDB UID and optional status/type
-                if let Some(tasks) = response["tasks"].as_array_mut() {
+                if let Some(tasks) = task_list_mut(&mut response) {
                     tasks.retain(|task| {
                         let mut keep = task["crdb_guid"]
                             .as_str()
@@ -275,7 +275,7 @@ impl CrdbTaskCommands {
                 // Cancel the task
                 let _: serde_json::Value = client
                     .post(
-                        &format!("/crdb_tasks/{}/actions/cancel", task_id),
+                        &format!("/v1/crdb_tasks/{}/actions/cancel", task_id),
                         &serde_json::json!({}),
                     )
                     .await
@@ -289,7 +289,7 @@ impl CrdbTaskCommands {
                 // Try to retry the task
                 let result: Result<serde_json::Value, _> = client
                     .post(
-                        &format!("/crdb_tasks/{}/actions/retry", task_id),
+                        &format!("/v1/crdb_tasks/{}/actions/retry", task_id),
                         &serde_json::json!({}),
                     )
                     .await;
@@ -309,7 +309,7 @@ impl CrdbTaskCommands {
                 // Note: Pause endpoint may not exist in all versions
                 let result: Result<serde_json::Value, _> = client
                     .post(
-                        &format!("/crdb_tasks/{}/actions/pause", task_id),
+                        &format!("/v1/crdb_tasks/{}/actions/pause", task_id),
                         &serde_json::json!({}),
                     )
                     .await;
@@ -328,7 +328,7 @@ impl CrdbTaskCommands {
                 // Note: Resume endpoint may not exist in all versions
                 let result: Result<serde_json::Value, _> = client
                     .post(
-                        &format!("/crdb_tasks/{}/actions/resume", task_id),
+                        &format!("/v1/crdb_tasks/{}/actions/resume", task_id),
                         &serde_json::json!({}),
                     )
                     .await;
@@ -345,6 +345,16 @@ impl CrdbTaskCommands {
         }
 
         Ok(())
+    }
+}
+
+/// `GET /v1/crdb_tasks` returns a JSON array of tasks; also accept an object
+/// wrapping them in a `tasks` field.
+fn task_list_mut(response: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    if response.is_array() {
+        response.as_array_mut()
+    } else {
+        response.get_mut("tasks")?.as_array_mut()
     }
 }
 
