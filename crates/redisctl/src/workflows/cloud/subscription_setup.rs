@@ -58,7 +58,7 @@ pub struct SubscriptionSetupArgs {
     pub high_availability: bool,
 
     /// Enable data persistence
-    #[arg(long, default_value = "true")]
+    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     #[serde(default = "default_true")]
     pub data_persistence: bool,
 
@@ -386,11 +386,35 @@ fn build_subscription_payload(args: &SubscriptionSetupArgs, payment_method_id: u
 
     // Redis Cloud API requires at least one database in the initial subscription
     let databases = if !args.skip_database {
-        vec![json!({
+        let mut db = json!({
             "name": args.database_name,
             "memoryLimitInGb": args.database_memory_gb,
-            "protocol": "redis"
-        })]
+            "protocol": "redis",
+            "replication": args.high_availability,
+            "dataPersistence": if args.data_persistence {
+                "aof-every-1-second"
+            } else {
+                "none"
+            },
+            "throughputMeasurement": {
+                "by": "operations-per-second",
+                "value": args.database_throughput
+            }
+        });
+        if let Some(ref modules) = args.modules {
+            let module_specs: Vec<Value> = modules
+                .split(',')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| json!({ "name": m }))
+                .collect();
+            if !module_specs.is_empty()
+                && let Some(obj) = db.as_object_mut()
+            {
+                obj.insert("modules".to_string(), Value::Array(module_specs));
+            }
+        }
+        vec![db]
     } else {
         // Even when skipping database, we need a minimal one for API requirements
         vec![json!({
@@ -460,5 +484,130 @@ async fn wait_for_task_completion(
                 tokio::time::sleep(interval).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redis_cloud::flexible::subscriptions::SubscriptionCreateRequest;
+
+    fn sample_args() -> SubscriptionSetupArgs {
+        SubscriptionSetupArgs {
+            name: "test-sub".to_string(),
+            provider: "aws".to_string(),
+            region: "us-east-1".to_string(),
+            payment_method_id: Some("42".to_string()),
+            database_name: "prod-db".to_string(),
+            database_memory_gb: 2.5,
+            database_throughput: 25000,
+            modules: Some("RedisJSON, RediSearch".to_string()),
+            high_availability: true,
+            data_persistence: true,
+            skip_database: false,
+            wait: true,
+            wait_timeout: 600,
+            wait_interval: 10,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn build_subscription_payload_includes_database_options() {
+        let args = sample_args();
+        let payload = build_subscription_payload(&args, 42);
+
+        let db = &payload["databases"][0];
+        assert_eq!(db["name"], "prod-db");
+        assert_eq!(db["memoryLimitInGb"], 2.5);
+        assert_eq!(db["protocol"], "redis");
+        assert_eq!(db["replication"], true);
+        assert_eq!(db["dataPersistence"], "aof-every-1-second");
+        assert_eq!(
+            db["throughputMeasurement"],
+            json!({
+                "by": "operations-per-second",
+                "value": 25000
+            })
+        );
+        assert_eq!(
+            db["modules"],
+            json!([
+                { "name": "RedisJSON" },
+                { "name": "RediSearch" }
+            ])
+        );
+
+        // Verify payload matches redis-cloud's typed request schema
+        let typed: SubscriptionCreateRequest = serde_json::from_value(payload)
+            .expect("payload should deserialize into SubscriptionCreateRequest");
+        assert_eq!(typed.databases.len(), 1);
+        assert_eq!(typed.databases[0].replication, Some(true));
+        assert_eq!(
+            typed.databases[0].data_persistence.as_deref(),
+            Some("aof-every-1-second")
+        );
+        let throughput = typed.databases[0]
+            .throughput_measurement
+            .as_ref()
+            .expect("throughputMeasurement should be set");
+        assert_eq!(throughput.by, "operations-per-second");
+        assert_eq!(throughput.value, 25000);
+        let modules = typed.databases[0]
+            .modules
+            .as_ref()
+            .expect("modules should be set");
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].name, "RedisJSON");
+        assert_eq!(modules[1].name, "RediSearch");
+    }
+
+    #[test]
+    fn build_subscription_payload_disables_ha_and_persistence_when_false() {
+        let mut args = sample_args();
+        args.high_availability = false;
+        args.data_persistence = false;
+        args.modules = None;
+
+        let payload = build_subscription_payload(&args, 42);
+        let db = &payload["databases"][0];
+        assert_eq!(db["replication"], false);
+        assert_eq!(db["dataPersistence"], "none");
+        assert!(db.get("modules").is_none());
+    }
+
+    #[test]
+    fn build_subscription_payload_skip_database_uses_minimal_db() {
+        let mut args = sample_args();
+        args.skip_database = true;
+
+        let payload = build_subscription_payload(&args, 42);
+        let db = &payload["databases"][0];
+        assert_eq!(db["name"], "minimal-db");
+        assert_eq!(db["memoryLimitInGb"], 0.1);
+        assert_eq!(db["protocol"], "redis");
+        assert!(db.get("modules").is_none());
+    }
+
+    #[test]
+    fn data_persistence_flag_accepts_explicit_boolean_values() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: SubscriptionSetupArgs,
+        }
+
+        let default_cli = TestCli::try_parse_from(["subscription-setup"]).unwrap();
+        assert!(default_cli.args.data_persistence);
+
+        let disabled_cli =
+            TestCli::try_parse_from(["subscription-setup", "--data-persistence", "false"]).unwrap();
+        assert!(!disabled_cli.args.data_persistence);
+
+        let enabled_cli =
+            TestCli::try_parse_from(["subscription-setup", "--data-persistence", "true"]).unwrap();
+        assert!(enabled_cli.args.data_persistence);
     }
 }
