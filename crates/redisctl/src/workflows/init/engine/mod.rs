@@ -10,6 +10,7 @@ mod docker;
 mod env;
 mod example;
 mod install;
+pub(crate) mod launcher;
 mod mcp;
 mod pins;
 mod products;
@@ -286,10 +287,12 @@ impl Plan {
         self.mcp.uvx_missing
     }
 
-    /// No `sh` on PATH to run the MCP launchers; the configs are still written and
-    /// the caller should say so rather than promise the servers start.
-    pub fn mcp_shell_missing(&self) -> bool {
-        self.mcp.sh_missing
+    pub fn mcp_launcher_missing(&self) -> bool {
+        self.mcp.launcher_missing
+    }
+
+    pub fn redis_mcp_agents(&self) -> &[Agent] {
+        &self.mcp.redis_agents
     }
 
     /// The change report this plan predicts, in the order a run reports it.

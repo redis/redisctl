@@ -141,6 +141,12 @@ pub fn read_env_key(dir: &Path, rel: &str, key: &str) -> Option<String> {
     value_in(&read_if(dir, rel)?, key)
 }
 
+/// At launch, allow files edited since init ran. Their last definition wins.
+pub(super) fn launch_value(content: &str, key: &str) -> Option<String> {
+    let captures = key_line(key).captures_iter(content).last()?;
+    Some(parse_value(&captures[2]).to_string())
+}
+
 fn value_in(content: &str, key: &str) -> Option<String> {
     let captures = key_line(key).captures(content)?;
     Some(parse_value(&captures[2]).to_string())
@@ -193,7 +199,7 @@ fn replace_value(content: &str, key: &str, assignment: &str) -> String {
 }
 
 fn env_assignment(key: &str, value: &str) -> Result<String, InitError> {
-    // Literal quoting keeps dotenv readers and the MCP shell in agreement.
+    // Literal quoting keeps dotenv readers and the MCP launcher in agreement.
     let quote = if value.contains(['$', '`', '\\', '"']) {
         '\''
     } else {

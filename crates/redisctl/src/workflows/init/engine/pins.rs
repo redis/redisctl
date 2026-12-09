@@ -6,7 +6,7 @@
 //! reaches an existing project when init runs there again, because a differing entry is
 //! replaced.
 
-/// The data-plane MCP server, run by uvx. The REDIS_PWD handoff in `mcp::SPLIT_PASSWORD`
+/// The data-plane MCP server, run by uvx. The REDIS_PWD handoff in the MCP launcher
 /// was verified against this version.
 pub(crate) const REDIS_MCP_SERVER: &str = "redis-mcp-server==0.5.1";
 
