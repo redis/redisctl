@@ -350,9 +350,9 @@ pub async fn get_redis_versions(
     let client = conn_mgr.create_cloud_client(profile_name).await?;
 
     let path = if let Some(sub_id) = subscription_id {
-        format!("/redis-versions?subscription={}", sub_id)
+        format!("/subscriptions/redis-versions?subscriptionId={}", sub_id)
     } else {
-        "/redis-versions".to_string()
+        "/subscriptions/redis-versions".to_string()
     };
 
     let response = client

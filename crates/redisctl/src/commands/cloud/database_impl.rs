@@ -843,7 +843,7 @@ pub async fn get_backup_status(
 
     let response = client
         .get_raw(&format!(
-            "/subscriptions/{}/databases/{}/backup-status",
+            "/subscriptions/{}/databases/{}/backup",
             subscription_id, database_id
         ))
         .await
@@ -1037,7 +1037,7 @@ pub async fn get_import_status(
 
     let response = client
         .get_raw(&format!(
-            "/subscriptions/{}/databases/{}/import-status",
+            "/subscriptions/{}/databases/{}/import",
             subscription_id, database_id
         ))
         .await
@@ -1404,7 +1404,7 @@ pub async fn get_slow_log(
 
     let response = client
         .get_raw(&format!(
-            "/subscriptions/{}/databases/{}/slowlog?limit={}&offset={}",
+            "/subscriptions/{}/databases/{}/slow-log?limit={}&offset={}",
             subscription_id, database_id, limit, offset
         ))
         .await
@@ -1972,7 +1972,7 @@ pub async fn get_upgrade_status(
 
     let response = client
         .get_raw(&format!(
-            "/subscriptions/{}/databases/{}/redis-version-upgrade-status",
+            "/subscriptions/{}/databases/{}/upgrade",
             subscription_id, database_id
         ))
         .await
@@ -2018,13 +2018,13 @@ pub async fn upgrade_redis(
     let client = conn_mgr.create_cloud_client(profile_name).await?;
 
     let request = json!({
-        "redisVersion": version
+        "targetRedisVersion": version
     });
 
     let response = client
         .post_raw(
             &format!(
-                "/subscriptions/{}/databases/{}/upgrade-redis-version",
+                "/subscriptions/{}/databases/{}/upgrade",
                 subscription_id, database_id
             ),
             request,

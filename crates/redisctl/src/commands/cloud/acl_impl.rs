@@ -241,7 +241,7 @@ pub async fn create_redis_rule(
     });
 
     let response = client
-        .post_raw("/acl/redis-rules", request_data)
+        .post_raw("/acl/redisRules", request_data)
         .await
         .context("Failed to create Redis rule")?;
 
@@ -284,7 +284,7 @@ pub async fn update_redis_rule(
 
     let response = client
         .put_raw(
-            &format!("/acl/redis-rules/{}", id),
+            &format!("/acl/redisRules/{}", id),
             serde_json::Value::Object(update_data),
         )
         .await
@@ -317,7 +317,7 @@ pub async fn delete_redis_rule(
         .await?;
 
     let response = client
-        .delete_raw(&format!("/acl/redis-rules/{}", id))
+        .delete_raw(&format!("/acl/redisRules/{}", id))
         .await
         .context("Failed to delete Redis rule")?;
 
